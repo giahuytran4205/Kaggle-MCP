@@ -19,7 +19,7 @@ settings available through the web RPC used by Kaggle's editor.
 | Keep the session alive without a browser | session lives server-side; `keepalive` beats the idle timer by executing a no-op |
 | Session status, GPU/TPU quota, execution-log streaming | `GetKernelSessionStatus`, `GetAcceleratorQuotaStatistics`, `/v1/kernels/logs/stream/{owner}/{slug}` |
 | **Every kagglesdk feature in the CLI** | `kaggle-ext raw service.path.method --args '{...}'` — generic dispatcher over all 23 kagglesdk service clients (152 methods): kernels, datasets, competitions, models, discussions, agents, benchmarks, search... |
-| **MCP server** | `kaggle-ext mcp` — 26 stateless tools (session lifecycle, persistence settings, exec, files, notebook editing, snapshot, raw SDK passthrough) for any MCP client |
+| **MCP server** | `kaggle-ext mcp` — 9 stateful tools for agents; automatic session/URL handling and paged output |
 
 The session is created and owned server-side by Kaggle — no browser needs to
 stay open. The `jupyterUrl` (`https://kkb-production.jupyter-proxy.kaggle.net/k/<session_id>/<jwt>/proxy`)
@@ -51,7 +51,70 @@ pip install -e .
 Requires Python 3.10 or newer. The MCP server supports official SDK 1.x
 (`FastMCP`) and 2.x (`MCPServer`).
 
-## Python usage
+## API for AI agents
+
+Use `KaggleAgent` for everyday work. It remembers the active session, resolves
+Jupyter URLs internally, and returns short task ids for long operations.
+
+```python
+from kaggle_extend_api import KaggleAgent
+
+agent = KaggleAgent()
+opened = agent.open("user/notebook")  # find/reconnect; create only if absence is confirmed
+while opened.get("status") == "running":
+    opened = agent.job(opened["job"], wait=20)
+if opened.get("status") == "error":
+    raise RuntimeError(opened["error"])  # includes code/message/next_action
+
+reply = agent.run("print('hello from Kaggle')")
+while reply["status"] == "running":
+    reply = agent.job(reply["job"], wait=20)
+print(reply.get("text", reply.get("error")))
+
+agent.files("write", "example.txt", text="hello")  # no local staging file
+print(agent.files("read", "example.txt"))
+agent.stop()  # explicit; exiting the process does not stop compute
+```
+
+For a first session when discovery cannot confirm absence, explicitly request
+`agent.open("user/notebook", mode="create")`. `mode="connect"` never creates.
+Automatic mode uses saved session ids and Kaggle's account session list, then
+checks the operation to obtain its signed URL. API-created ids are remembered
+atomically in `~/.kaggle/kaggle_extend_api_sessions.json` (at most 100 notebook
+entries, **ids only, no URLs/tokens**). Set `KAGGLE_EXT_SESSION_CACHE` to choose
+another location. Disk failures are reported via `session.options.session_id_cached`.
+After a restart, `open(slug)` can reconnect from that cache; a known numeric id
+also works with `open(session_id=123)`.
+
+Account-wide discovery through `ListKernelSessions` needs a web identity where
+Kaggle does not accept SDK auth. Its anonymous HTTP 200 empty response is checked
+against `GetCurrentUser`, so it cannot silently trigger duplicate compute.
+`GetKernel.mostRecentRunId` is only a fallback candidate: a closed latest run
+does not prove another interactive session is absent. Discovery/auth/network
+failures stop automatic creation. No browser is opened by ordinary API/MCP calls.
+
+Calls wait at most 20 seconds (`wait=2` by default); `run(timeout=300)` controls
+the separate execution deadline. Poll the returned job id rather than repeat
+the code. A code exception sets `execution_status="error"`; transport job status
+can still be `done`. An execution timeout leaves the session `uncertain` because
+code may still be running; reconnect or stop explicitly before further work.
+
+Job output defaults to 6,000 characters. Follow `next_offset` using
+`job(id, offset=..., max_chars=...)`; this never re-executes code. Text is emitted
+once, rich MIME payloads/base64 are omitted, and writes return acknowledgments
+without echoing source. Keep useful images/data as remote files and download
+them. Completed results are retained for 64 jobs (up to 1,000,000 text chars per
+run); older completed results are evicted. Running output becomes available on
+completion. Jobs and live Python objects remain in memory, not on disk.
+
+`files` groups list/read/write/upload/download/delete, and `notebook` groups
+list/read/append/replace/delete for cells. List defaults to 50 entries; reads
+default to 6,000 characters, both use `next_offset`. Text files must be at most
+2 MB; download larger/binary files. Paths refer to `/kaggle/working`. `settings`
+reads/sets native persistence and optionally accelerator quota. Mutations are
+never retried automatically. Keep a single agent instance per trusted caller.
+
+## Low-level Python usage
 
 ```python
 from kaggle_extend_api import KaggleSessionClient
@@ -145,25 +208,43 @@ Add to any MCP client config:
 }
 ```
 
-26 tools: `kaggle_whoami`, `kaggle_session_create/wait/stop/status`, `kaggle_quota`,
-`kaggle_persistence_get/set`,
-`kaggle_logs`, `kaggle_exec`, `kaggle_kernels_list`, `kaggle_files_list`,
-`kaggle_file_get/put/delete`, `kaggle_notebook_cells/get_cell/append/set_cell/
-delete_cell/get/save`, `kaggle_snapshot`, `kaggle_restore`, `kaggle_raw`,
-`kaggle_raw_services`. Tools are stateless — `kaggle_session_create` returns
-`session_id` + `jupyter_url` that the agent passes into the tool calls.
+The MCP server exposes **9 tools**:
 
-`kaggle_session_create(wait=false)` returns the operation immediately; pass
-its `operation_name` to `kaggle_session_wait`. The wait result includes the
-session id even when the completed operation omits its metadata.
-`kaggle_logs` accepts either `slug` (latest batch run) or `session_id`
-(interactive session). An empty log response is valid; notebook code output
-is returned by `kaggle_exec`.
-Kaggle may return `400` while an interactive session is active or terminating;
-its persisted execution log becomes readable after termination. MCP log reads
-have a configurable socket `timeout` (30 seconds by default).
-SSE log events are decoded as UTF-8, received without waiting for a large
-buffer, and support multiline event data.
+| Tool | Use |
+| --- | --- |
+| `kaggle_status` | Active sessions and usage; `discover=true` queries account sessions |
+| `kaggle_notebooks` | Find notebook refs; defaults to yours |
+| `kaggle_open` | Discover/connect/create and select active session; no Jupyter URL argument |
+| `kaggle_run` | Run code once; short reply or job id |
+| `kaggle_job` | Wait/read output pages without running code again |
+| `kaggle_files` | List/read/write/upload/download/delete |
+| `kaggle_notebook` | Read/edit individual cells, no full notebook JSON needed |
+| `kaggle_settings` | Native persistence and optional quota |
+| `kaggle_stop` | Stop active/named session, including running code |
+
+Typical MCP calls:
+
+```text
+kaggle_open({"slug":"user/notebook"})
+kaggle_job({"id":"j1","wait":20})         # only if open is still running
+kaggle_run({"code":"print(1+1)"})          # active session remembered
+kaggle_files({"action":"read","path":"result.txt"})
+kaggle_stop({})
+```
+
+Sessions have short handles (`s1`, `s2`) when switching between notebooks. Omit
+`session` for the active one. Tool instructions describe the common flow and
+typed enums limit action choices. Expected errors include `code`, `message`
+and `next_action`; input failures use MCP `isError`. Job failures are reported
+in `status="error"` rather than losing the job/session reference. Responses use
+one compact JSON text block, without duplicated `structuredContent`.
+
+Version 0.2.0 provides this interface. The previous 0.1.0 26-tool MCP is
+preserved only in Git commit `21e7aa6`.
+The current server has one interface: no legacy tools or profile switch.
+Both `kaggle-ext mcp` and `python -m kaggle_extend_api.mcp_server` start the
+same 9-tool server. Advanced raw calls, logs and snapshots remain available
+through the Python API/CLI when needed.
 
 On Windows, if `kaggle-ext` is not on PATH, use the virtual environment's
 Python executable as the MCP command, with args
@@ -188,12 +269,17 @@ existing notebook intended for testing:
 
 ```bash
 python scripts/smoke_live.py your-username/test-notebook
+python scripts/smoke_agent_live.py your-username/test-notebook
 ```
 
-It uses CPU sessions, tests code execution, binary/Unicode files, notebook
-editing, nested restore, snapshot and all 26 MCP tools over stdio, removes
-its temporary remote files, and stops its sessions in cleanup. The live
-script requires MCP SDK 2.x; the offline suite also runs with SDK 1.x.
+Both smokes use CPU sessions and remove their temporary files before stopping
+compute. `smoke_live.py` tests the low-level Python API (execution/errors,
+binary files, nested restore, notebook CRUD and snapshot).
+`smoke_agent_live.py` tests all 9 MCP tools over real stdio, automatic session/
+URL discovery in a fresh client, paged output and actionable errors. They work
+with MCP SDK 1.x and 2.x. Use a dedicated test notebook with no other active
+session. Private notebook settings may report a web-authentication requirement,
+which is checked as an expected error.
 
 ## Notes
 
@@ -241,10 +327,12 @@ This command tries saved/SDK authentication and existing browser cookies. Add
 `--no-browser-login` to fail without opening anything. Once verified, extracted
 cookies are saved outside the project for later API/CLI/MCP calls.
 
-If discovery fails, it opens Kaggle's **login page in the existing Chrome**,
-without a temporary profile or debugging arguments. It does not open a notebook
-or start a compute session. Complete normal login; the helper automatically
-checks authentication and saves only a verified session. If OS encryption or a
+If discovery fails, `auth web-auto` opens the installed Chrome (or Edge) with a
+dedicated persistent auth profile outside the repo. Sign in once; the helper
+automatically collects Kaggle cookies, checks a real unchanged-mode write, and
+saves a verified session. No extension or manual export is needed. The profile
+is separate from your ordinary Chrome profile; it does not open a notebook or
+start compute. Firefox uses the normal browser fallback. If OS encryption or a
 locked database still prevents reading cookies, export only Kaggle cookies to
 `~/.kaggle/kaggle_extend_api_web_cookies.json`. That file is detected and checked
 by the same login helper. Signing in cannot remove browser/OS cookie protection.
@@ -255,7 +343,8 @@ shadow copies. Browser cookie reading uses
 
 `auth web-login --slug user/notebook` explicitly opens normal Chrome; select
 Edge with `--browser msedge`, or Firefox with `--browser firefox`. A separate
-Playwright context is available only by explicit `--isolated-profile` and uses
+automatically collected persistent login is available with `--managed-profile`;
+a temporary Playwright context is available with `--isolated-profile`. They use
 [Playwright's authenticated-state APIs](https://playwright.dev/python/docs/auth).
 Login cookies are credentials; keep the saved file outside source control.
 
@@ -340,6 +429,6 @@ and the OAuth-only native runtime roundtrip have been verified.
   `.snapshot(local_dir)`, `.restore(local_dir)`
 * `KaggleSessionClient.raw(service_path, method, args=None, download_to=None)` —
   call any kagglesdk method; `.raw_services()` enumerates all of them.
-* `kaggle_extend_api.mcp_server` — MCP server (`kaggle-ext mcp`), 26 tools.
+* `kaggle_extend_api.mcp_server` — MCP server (`kaggle-ext mcp`), 9 stateful agent tools.
 * `parse_channels_url(wss_url) -> (base_url, kernel_id)` — for URLs copied from
   a browser DevTools network tab.

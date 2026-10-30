@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kaggle-extend-api"
-version = "0.1.0"
-description = "Extended Kaggle API: interactive notebook sessions (create/stop/tools) with a live Jupyter server URL, authenticated like the kaggle CLI."
+version = "0.2.0"
+description = "Agent-friendly Kaggle sessions: automatic connections, background jobs, compact MCP tools and Jupyter file/notebook operations."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

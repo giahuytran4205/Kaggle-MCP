@@ -156,6 +156,18 @@ class PersistenceMixin:
             result = response.json()
             if not isinstance(result, dict) or result.get("error"):
                 raise SessionError(f"Kaggle {method} returned an invalid or error response")
+            if method == "ListKernelSessions" and not result.get("sessions"):
+                # Kaggle returns 200 + empty sessions even to anonymous users.
+                # Verify identity before interpreting emptiness as no compute.
+                identity = http.post("https://www.kaggle.com/api/i/users.UsersService/GetCurrentUser",
+                                     json={}, headers=headers, timeout=(10, 30), allow_redirects=False)
+                try:
+                    user = identity.json() if identity.status_code == 200 else {}
+                    user_id = user.get("id") if isinstance(user, dict) else None
+                    if not str(user_id).isdigit() or int(user_id) <= 0:
+                        raise AuthenticationError("Account session discovery requires a signed-in web identity; an anonymous empty response is not a session list")
+                finally:
+                    identity.close()
             return result
         except (requests.RequestException, ValueError) as exc:
             raise SessionError(f"Kaggle {method} request failed; check web authentication and connectivity") from exc

@@ -1,4 +1,76 @@
-# API / MCP verification — updated 2026-10-06
+# API / MCP verification — updated 2026-10-30
+
+## Agent API and compact MCP — 2026-10-30
+
+The `kaggle-ext mcp` server now exposes 9 stateful tools. Per the user's request,
+the original 26-tool implementation is preserved only in baseline commit
+`21e7aa6`, and has been removed from the current source. There is no profile
+switch; both CLI and module entry points serve the same new tools. Added the exported `KaggleAgent` Python API: active session handles,
+background open/run jobs, bounded waits, paged text, grouped files/notebook edits,
+native persistence/quota settings, and explicit stop. No signed URL is required
+or emitted by agent tools. Results are one compact JSON text block; application
+errors are JSON with code/message/next_action and MCP isError=true. Code errors
+are separate from transport-job completion. Tool annotations identify reads and
+potentially destructive operations.
+
+Discovery now includes the editor's `ListKernelSessions` RPC and public
+GetOperation URL resolution. A real unauthenticated list probe returned 200 with
+only quota defaults, identical to the OAuth-only empty response. Empty lists
+are now checked against `GetCurrentUser` before being trusted; failures trigger
+the existing browser/saved-cookie fallback. Full account discovery and private
+notebook web settings still need accepted web authentication. SDK-created
+session ids are atomically cached outside the repo, without URLs or tokens, so
+fresh processes can reconnect by slug without web authentication. Latest-run
+metadata is only a candidate, never proof that other compute is absent. Auto
+mode fails safely on inconclusive discovery; explicit create is available.
+
+Concurrency/error regressions cover duplicate opens, refusing a second run on
+a busy session, polling without re-execution, stopping during readiness waits,
+code timeouts leaving uncertain state, ambiguous create failures, known 409
+conflicts, auth recovery, output pagination/MIME omission, output eviction,
+anonymous discovery, secret URL redaction, external id caching, text size checks,
+and paged cell/file operations. Real stdio tests exercise discovery/validation,
+the fake-backed complete agent flow, error recovery and absence of legacy tools.
+Low-level SSE regressions remain in the Python API tests.
+
+Final offline regression: **148 tests passed on both** Python 3.14.3 /
+kagglesdk 0.1.37 / MCP 2.3.0 and Python 3.13.11 / kagglesdk 0.1.30 / MCP 1.26.0.
+Sources and scripts compile. The editable package was rebuilt/reinstalled.
+Exact credential matching across 32 source/test/script/doc files found zero
+matches for current OAuth access/refresh credentials.
+
+Live `scripts/smoke_agent_live.py` exercised all 9 tools over real stdio on a
+temporary **private** notebook, `giahuytran1/kea-agent-smoke-87b808c9`:
+
+- CPU session **363879520** opened and ran code successfully.
+- A fresh API client independently found that session by slug and resolved its
+  Jupyter URL from the saved id/operation. Its Jupyter server probe succeeded.
+- Verified direct text read/write, file upload/download/delete, notebook cell
+  append/list/replace/read/delete, 7,001 characters of output read in pages
+  without re-execution, and an expected ValueError with a usable follow-up call.
+- Native settings on the private notebook correctly reported web authentication
+  required. A live persistence mode change remains unverified; this smoke did
+  not change persistence or use GPU allocation.
+- Removed temporary remote files, stopped session 363879520, and deleted the
+  private scratch notebook. Initial CPU API probes 363868746 and 363869133 were
+  also cancelled. The chosen original notebook returned a creation conflict
+  during agent smoke; no new session was created by that rejected request.
+
+Measured MCP tool-discovery JSON: **7,098 characters / 9 tools**, compared with
+**15,636 characters / 26 tools** for the old implementation before its removal, about **55% fewer schema
+characters**. This is a character measurement, not a tokenizer benchmark.
+The live agent smoke passed with MCP 2.3.0; MCP 1.26.0 was exercised over real
+stdio with a fake Kaggle backend in the offline suite.
+
+Run the new MCP smoke only against a dedicated test notebook:
+
+```powershell
+.venv\Scripts\python.exe scripts/smoke_agent_live.py owner/test-notebook
+```
+
+Baseline commit `21e7aa6` was also checked from an isolated archive: 124 tests
+passed with MCP 2.3.0. The rest of this file preserves earlier verification
+history; old tool names below refer to that baseline, not current tools.
 
 Test notebook: `giahuytran1/notebookc655d6e79f`. Live sessions used CPU.
 

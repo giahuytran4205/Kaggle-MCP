@@ -185,6 +185,101 @@ class KaggleSessionClient(PersistenceMixin):
     # session lifecycle
     # ------------------------------------------------------------------
 
+    def active_sessions(self, slug: Optional[str] = None) -> list:
+        """Discover account sessions through the editor's read-only list RPC.
+
+        This differs from get_kernel_session_status (latest batch run). No
+        notebook, compute, or browser is opened. Web RPC authentication policy
+        is shared with native persistence; OAuth works where Kaggle accepts it.
+        """
+        kernel_id = None
+        if slug is not None:
+            owner, name = self._normalize_slug(slug).split("/", 1)
+            kernel_id = self.raw("kernels.kernels_api_client", "get_kernel",
+                                 {"user_name": owner, "kernel_slug": name}).get("metadata", {}).get("id")
+            if not isinstance(kernel_id, int) or kernel_id <= 0:
+                raise SessionError("Notebook metadata did not return a valid id")
+        response = self._web_rpc("ListKernelSessions", {})
+        rows = response.get("sessions", [])
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise SessionError("ListKernelSessions returned an invalid sessions list")
+        return [row for row in rows if kernel_id is None or str(row.get("kernelId")) == str(kernel_id)]
+
+    def find_session(self, slug: str, *, timeout: float = 600) -> Optional[KernelSession]:
+        """Resolve the notebook's latest interactive operation without creation.
+
+        Prefer the persisted SDK session id, then the authenticated account
+        list. GetKernel.mostRecentRunId is only a fallback candidate; a closed
+        candidate is not evidence that no other interactive session exists.
+        """
+        slug = self._normalize_slug(slug)
+        from kaggle_extend_api.session_cache import lookup
+        cached_id = lookup(slug)
+        if cached_id:
+            request = GetOperationRequest()
+            request.name = f"operations/create-kernel-session/{cached_id}"
+            try:
+                self._refresh_auth()
+                cached = self._operations.get_operation(request).to_dict()
+            except Exception as exc:
+                raise SessionError("Cannot inspect cached session; reconnect by session id or check authentication before retrying") from exc
+            if not cached.get("error"):
+                return self.connect_session(cached_id, slug=slug, timeout=timeout)
+        owner, name = slug.split("/", 1)
+        metadata = self.raw("kernels.kernels_api_client", "get_kernel",
+                            {"user_name": owner, "kernel_slug": name}).get("metadata", {})
+        kernel_id = metadata.get("id")
+        if not isinstance(kernel_id, int) or kernel_id <= 0:
+            raise SessionError("Notebook metadata did not return a valid id")
+        from kaggle_extend_api.errors import AuthenticationError
+        try:
+            active = self.active_sessions()
+        except AuthenticationError:
+            active = None
+        if active is not None:
+            matches = [row for row in active if str(row.get("kernelId")) == str(kernel_id)
+                       and "batch" not in str(row.get("type", "")).lower()]
+            if len(matches) > 1:
+                raise SessionError("Multiple interactive sessions match; choose a session id from active_sessions")
+            if not matches:
+                return None
+            run_id = matches[0].get("kernelRunId")
+        else:
+            notebook = self._web_rpc("GetKernel", {"kernelId": kernel_id})
+            run_id = notebook.get("mostRecentRunId")
+        if not run_id:
+            raise SessionError("Session discovery is unavailable with current auth; use open(mode='create') explicitly or configure web auth. No compute was allocated")
+        if not str(run_id).isdigit() or int(run_id) <= 0:
+            raise SessionError("GetKernel returned an invalid mostRecentRunId")
+        request = GetOperationRequest()
+        request.name = f"operations/create-kernel-session/{run_id}"
+        try:
+            self._refresh_auth()
+            operation = self._operations.get_operation(request).to_dict()
+        except Exception as exc:
+            raise SessionError("Cannot resolve latest notebook operation; use active_sessions with web auth or connect_session with a known session id") from exc
+        error = operation.get("error") or {}
+        if operation.get("done") and error:
+            if error.get("code") == 1 and "clos" in error.get("message", "").lower():
+                if active is None:
+                    raise SessionError("Latest known session is closed, but account-wide discovery is unauthenticated; use open(mode='create') explicitly or configure web auth. No compute was allocated")
+                return None
+            raise SessionError("Latest operation failed; inspect it before creating new compute")
+        session = KernelSession(int(run_id), request.name, slug)
+        if operation.get("done"):
+            url, tokenized = operation_result(operation)
+            session.mark_ready(url, tokenized)
+            return session
+        return self.wait_session(session, timeout=timeout)
+
+    def connect_session(self, session_id: int, *, slug: str = "", timeout: float = 600) -> KernelSession:
+        """Resolve an existing session's signed Jupyter URL without creating one."""
+        if isinstance(session_id, bool) or not isinstance(session_id, int) or session_id <= 0:
+            raise ValueError("session_id must be a positive integer")
+        session = KernelSession(session_id, f"operations/create-kernel-session/{session_id}",
+                                self._normalize_slug(slug) if slug else "")
+        return self.wait_session(session, timeout=timeout)
+
     def create_session(
         self,
         slug: str,
@@ -260,6 +355,8 @@ class KaggleSessionClient(PersistenceMixin):
             slug=slug,
             options=options,
         )
+        from kaggle_extend_api.session_cache import remember
+        session.options["session_id_cached"] = remember(slug, session_id)
         if wait:
             session = self.wait_session(session, timeout=timeout, poll_interval=poll_interval)
         return session

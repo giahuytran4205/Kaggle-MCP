@@ -293,6 +293,29 @@ class JupyterTools:
         self._req("PUT", self._contents_path(remote_path), json=body)
         return remote_path
 
+    def read_text(self, remote_path: str, *, max_bytes: int = 2_000_000) -> str:
+        """Read a small UTF-8 text file. Download large/binary files instead."""
+        metadata = self._req("GET", self._contents_path(remote_path, content="0")).json()
+        if metadata.get("type") != "file":
+            raise ToolError("read_text requires a file; use notebook methods for .ipynb")
+        size = metadata.get("size")
+        if size is None or size > max_bytes:
+            raise ToolError("File size is unknown or exceeds text read limit; download it instead")
+        model = self._req("GET", self._contents_path(remote_path, content="1", format="text")).json()
+        text = model.get("content")
+        if model.get("format") != "text" or not isinstance(text, str):
+            raise ToolError("File is not text; download it instead")
+        if len(text.encode("utf-8")) > max_bytes:
+            raise ToolError("File exceeds text read limit; download it instead")
+        return text
+
+    def write_text(self, remote_path: str, text: str) -> None:
+        """Write UTF-8 text directly without staging a local file."""
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        self._req("PUT", self._contents_path(remote_path),
+                  json={"type": "file", "format": "text", "content": text})
+
     def delete_file(self, remote_path: str) -> None:
         try:
             self._req("DELETE", self._contents_path(remote_path))

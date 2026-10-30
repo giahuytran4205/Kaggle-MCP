@@ -64,42 +64,19 @@ def stdio_client():
 
 def test_stdio_discovery_and_validation(stdio_client):
     tools = stdio_client.request('tools/list', {})['tools']
-    assert len(tools) == 26
+    assert len(tools) == 9
     names = {t['name'] for t in tools}
-    assert {'kaggle_exec', 'kaggle_session_create', 'kaggle_notebook_save', 'kaggle_raw',
-            'kaggle_persistence_get', 'kaggle_persistence_set'} <= names
-    create = next(t for t in tools if t['name'] == 'kaggle_session_create')
-    assert 'wait' in create['inputSchema']['properties']
-    assert 'persistence' in create['inputSchema']['properties']
-    invalid = stdio_client.request('tools/call', {'name': 'kaggle_exec', 'arguments': {'url': 'invalid'}})
+    assert {'kaggle_open', 'kaggle_run', 'kaggle_job', 'kaggle_settings'} <= names
+    assert not {'kaggle_exec', 'kaggle_session_create', 'kaggle_raw'} & names
+    assert all('url' not in t['inputSchema'].get('properties', {}) for t in tools)
+    invalid = stdio_client.request('tools/call', {'name': 'kaggle_run', 'arguments': {}})
     assert invalid['isError']
-    error = stdio_client.request('tools/call', {'name': 'kaggle_kernels_list', 'arguments': {'url': 'invalid'}})
+    error = stdio_client.request('tools/call', {'name': 'kaggle_files', 'arguments': {}})
     assert error['isError']
-    assert '/proxy' in error['content'][0]['text']
+    assert json.loads(error['content'][0]['text'])['code'] == 'session_not_found'
 
 
 def test_stdio_error_does_not_break_followup_calls(stdio_client):
-    result = stdio_client.request('tools/call', {'name': 'kaggle_raw', 'arguments': {'service_method': 'invalid'}})
+    result = stdio_client.request('tools/call', {'name': 'kaggle_job', 'arguments': {'id': 'unknown'}})
     assert result['isError']
-    assert len(stdio_client.request('tools/list', {})['tools']) == 26
-
-
-def test_mcp_logs_zero_does_not_open_stream(monkeypatch):
-    from kaggle_extend_api import mcp_server as server
-    monkeypatch.setattr(server, '_client', lambda: pytest.fail('must not authenticate for limit=0'))
-    assert server.kaggle_logs('alice/demo', limit=0) == []
-
-
-def test_mcp_logs_closes_stream_at_limit(monkeypatch):
-    from types import SimpleNamespace
-    from kaggle_extend_api import mcp_server as server
-    closed = []
-    def events():
-        try:
-            yield {'data': 'first'}
-            yield {'data': 'second'}
-        finally:
-            closed.append(True)
-    monkeypatch.setattr(server, '_client', lambda: SimpleNamespace(logs_stream=lambda slug, **kw: events()))
-    assert server.kaggle_logs('alice/demo', limit=1) == [{'data': 'first'}]
-    assert closed == [True]
+    assert len(stdio_client.request('tools/list', {})['tools']) == 9

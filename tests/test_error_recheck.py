@@ -1,7 +1,6 @@
 """Additional checks of previously failing auth and log-stream paths."""
 
 import json
-import sys
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +13,6 @@ import requests
 from kaggle_extend_api.auth import resolve_auth
 from kaggle_extend_api.client import KaggleSessionClient
 from kaggle_extend_api.errors import SessionError
-from test_mcp import StdioClient
 
 
 @contextmanager
@@ -66,38 +64,19 @@ def test_live_http_sse_multiline_event_is_one_log(newline):
 
 
 @pytest.mark.parametrize('status', [200, 400])
-def test_mcp_stdio_reads_live_http_log_or_preserves_error(status):
-    with sse_server('data: {"data":"tiáº¿ng Viá»‡t"}\n\n', keep_open=status == 200, status=status) as endpoint:
-        bootstrap = f'''
-from kaggle_extend_api import KaggleSessionClient
-from kaggle_extend_api import mcp_server as server
-def client():
-    c = KaggleSessionClient(api_token="fake-test-token")
-    c._sdk.http_client()._endpoint = {endpoint!r}
-    return c
-server._client = client
-server.serve()
-'''
-        mcp_client = StdioClient([sys.executable, '-c', bootstrap])
+def test_api_reads_live_http_log_or_preserves_error(status):
+    with sse_server('data: {"data":"hello"}\n\n', keep_open=status == 200, status=status) as endpoint:
+        client = KaggleSessionClient(api_token='fake-test-token')
+        client._sdk.http_client()._endpoint = endpoint
+        stream = client.logs_stream('alice/demo', timeout=0.3)
         try:
-            mcp_client.request('initialize', {
-                'protocolVersion': '2024-11-05', 'capabilities': {},
-                'clientInfo': {'name': 'sse-regression', 'version': '1'},
-            })
-            mcp_client.notify('notifications/initialized')
-            result = mcp_client.request('tools/call', {
-                'name': 'kaggle_logs',
-                'arguments': {'slug': 'alice/demo', 'limit': 1, 'timeout': 0.3},
-            })
             if status == 200:
-                assert not result.get('isError', False)
-                assert 'tiáº¿ng Viá»‡t' in ''.join(c['text'] for c in result['content'])
+                assert next(stream) == {'data': 'hello'}
             else:
-                assert result['isError']
-                assert '400' in result['content'][0]['text']
-            assert len(mcp_client.request('tools/list', {})['tools']) == 26
+                with pytest.raises(SessionError, match='400'):
+                    next(stream)
         finally:
-            mcp_client.close()
+            stream.close()
 
 
 @pytest.mark.parametrize('data', [[], 'credentials', 123, None])

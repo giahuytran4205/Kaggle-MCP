@@ -2,7 +2,15 @@
 __pycache__/
 *.egg-info/
 _tmp_*
-smoke_*.py
+/smoke_*.py
 dist/
 build/
 .pytest_cache/
+
+.env
+.env.*
+credentials.json
+kaggle.json
+*cookies*.json
+kaggle_extend_api_web*.json
+kaggle_extend_api_sessions.json

@@ -162,10 +162,10 @@ def test_invalid_native_response_is_not_reported_as_success(data):
 
 
 def test_mcp_persistence_tools_delegate(monkeypatch):
-    from kaggle_extend_api import mcp_server
+    from kaggle_extend_api import mcp_server, KaggleAgent
     client = SimpleNamespace(get_persistence=Mock(return_value={"persistence": "files"}),
                              set_persistence=Mock(return_value={"changed": False}))
-    monkeypatch.setattr(mcp_server, "_client", lambda: client)
-    assert mcp_server.kaggle_persistence_get("owner/book") == {"persistence": "files"}
-    assert mcp_server.kaggle_persistence_set("owner/book", "files") == {"changed": False}
+    monkeypatch.setattr(mcp_server, "agent", KaggleAgent(client))
+    assert json.loads(mcp_server.kaggle_settings(slug="owner/book")) == {"persistence": "files"}
+    assert json.loads(mcp_server.kaggle_settings(slug="owner/book", persistence="files")) == {"changed": False}
     client.set_persistence.assert_called_once_with("owner/book", "files")

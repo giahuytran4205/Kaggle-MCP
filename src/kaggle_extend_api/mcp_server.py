@@ -1,329 +1,113 @@
-"""MCP (Model Context Protocol) server exposing the extended Kaggle API.
-
-Run with ``kaggle-ext mcp`` — a stdio MCP server. Tools are stateless: they
-return session ids / jupyter URLs that the caller passes back into later tool
-calls (MCP clients manage state between calls).
-
-Example client config (Claude Desktop / any MCP client)::
-
-    {
-      "mcpServers": {
-        "kaggle": {
-          "command": "kaggle-ext",
-          "args": ["mcp"]
-        }
-      }
-    }
-"""
+"""Default MCP: nine small tools, stateful sessions and bounded task replies."""
 
 import json
 from functools import wraps
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Literal, Optional
 
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from kaggle_extend_api.agent import KaggleAgent, error_detail
 try:
     from mcp.server.mcpserver import MCPServer
-    from mcp.server.mcpserver.exceptions import ToolError as MCPToolError
 except ModuleNotFoundError as exc:
     if exc.name != "mcp.server.mcpserver":
         raise
     from mcp.server.fastmcp import FastMCP as MCPServer
-    from mcp.server.fastmcp.exceptions import ToolError as MCPToolError
-
-from kaggle_extend_api import (
-    KaggleSessionClient,
-    JupyterTools,
-)
-from kaggle_extend_api.errors import KaggleExtendError
-mcp = MCPServer("kaggle-extend-api")
 
 
-def _client() -> KaggleSessionClient:
-    return KaggleSessionClient()
+mcp = MCPServer("kaggle-extend-api", instructions=(
+    "Use kaggle_open(slug) to discover/reuse a live session or create CPU compute if none exists. "
+    "Then kaggle_run(code) and kaggle_files; the active session is remembered, no URL needed. "
+    "For running tasks poll kaggle_job(id, wait=20), never repeat the original mutation. "
+    "Output is bounded; follow next_offset through kaggle_job without executing again. "
+    "Code errors have execution_status=error even when the transport job is done. "
+    "Use kaggle_stop when finished to release compute. All paths are relative to /kaggle/working. "
+    "Jobs live in this process. Session ids are cached outside the repo; open(slug) reconnects after restart. "
+    "If discovery cannot confirm absence, request mode=create explicitly to allocate. "
+    "Account-wide discovery and persistence writes may require one-time web authentication."
+))
+agent = KaggleAgent()
 
 
-def _tools(url: str) -> JupyterTools:
-    return JupyterTools(url)
-
-
-def _tool():
-    """Preserve expected API/input error details across MCP SDK versions."""
-    def register(fn):
-        @wraps(fn)
-        def invoke(*args, **kwargs):
+def tool(*, read_only=False, destructive=False):
+    def register(function):
+        @wraps(function)
+        def call(*args, **kwargs):
             try:
-                return fn(*args, **kwargs)
-            except (KaggleExtendError, ValueError, OSError, IndexError) as exc:
-                raise MCPToolError(str(exc)) from exc
-        return mcp.tool()(invoke)
+                # One compact JSON text block, avoiding the SDK's duplicated
+                # pretty text + structuredContent result wrapper.
+                return json.dumps(function(*args, **kwargs), ensure_ascii=False, separators=(",", ":"))
+            except Exception as exc:
+                return CallToolResult(isError=True, content=[TextContent(type="text", text=json.dumps(
+                    error_detail(exc), ensure_ascii=False, separators=(",", ":")))])
+        return mcp.tool(structured_output=False,
+                        annotations=ToolAnnotations(readOnlyHint=read_only, destructiveHint=destructive,
+                                                    openWorldHint=True))(call)
     return register
 
 
-# ----------------------------------------------------------------------
-# auth
-# ----------------------------------------------------------------------
-
-
-@_tool()
-def kaggle_whoami() -> Dict[str, Any]:
-    """Resolved Kaggle auth mode and username (token/OAuth/basic)."""
-    auth = _client().auth
-    return {"mode": auth.mode, "username": auth.username}
-
-
-# ----------------------------------------------------------------------
-# session lifecycle
-# ----------------------------------------------------------------------
-
-
-@_tool()
-def kaggle_session_create(
-    slug: str,
-    accelerator: Optional[str] = None,
-    internet: bool = False,
-    kernel_type: str = "notebook",
-    language: str = "python",
-    docker_image: Optional[str] = None,
-    timeout: float = 600.0,
-    wait: bool = True,
-    persistence: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Create an interactive Kaggle session. With wait=True, wait for its
-    Jupyter server. With wait=False, return immediately and pass operation_name
-    to kaggle_session_wait. Keep session_id and jupyter_url for later calls.
-
-    Args:
-        slug: username/kernel-slug of an existing notebook.
-        accelerator: t4 | p100 | tpu | a100 | h100 | l4 | ... or raw shape.
-        internet: enable internet in the session.
-        kernel_type: notebook | script.
-        language: python | r.
-        docker_image: pin an environment image (optional).
-        persistence: none | files | variables | variables_and_files; omit to preserve.
-            Changing mode requires KAGGLE_WEB_COOKIES_FILE. Already matching modes need no write.
-    """
-    session = _client().create_session(
-        slug,
-        accelerator=accelerator,
-        enable_internet=internet,
-        kernel_type=kernel_type,
-        language=language,
-        docker_image=docker_image,
-        wait=wait,
-        timeout=timeout,
-        persistence=persistence,
-    )
-    return session.to_dict()
-
-
-@_tool()
-def kaggle_persistence_get(slug: str) -> Dict[str, Any]:
-    """Read native notebook persistence (private notebooks may need web cookies)."""
-    return _client().get_persistence(slug)
-
-
-@_tool()
-def kaggle_persistence_set(slug: str, persistence: str) -> Dict[str, Any]:
-    """Set native mode: none/files/variables/variables_and_files and verify.
-    Changing requires KAGGLE_WEB_COOKIES_FILE; matching mode returns changed=false.
-    Set before stopping. Disabling persistence can discard saved state.
-    """
-    return _client().set_persistence(slug, persistence)
-
-
-@_tool()
-def kaggle_session_wait(operation: str, timeout: float = 600.0) -> Dict[str, Any]:
-    """Poll a create operation for readiness; returns jupyter_url when done."""
-    from kaggle_extend_api.session import KernelSession
-
-    client = _client()
-    transient = KernelSession(session_id=0, operation_name=operation, slug="")
-    client.wait_session(transient, operation_name=operation, timeout=timeout)
-    return {"operation": operation, **transient.to_dict()}
-
-
-@_tool()
-def kaggle_session_stop(session_id: int) -> Dict[str, Any]:
-    """Stop (cancel) an interactive session by id."""
-    return _client().stop_session(session_id)
-
-
-@_tool()
-def kaggle_session_status(slug: str) -> Dict[str, Any]:
-    """Latest run status of a kernel (queued/running/complete/error...)."""
-    client = _client()
-    user, kernel_slug = client._normalize_slug(slug).split("/", 1)
-    return client.session_status(user, kernel_slug)
-
-
-@_tool()
-def kaggle_quota() -> Dict[str, Any]:
-    """Weekly GPU/TPU quota usage."""
-    return _client().quota()
+@tool(read_only=True)
+def kaggle_status(discover: bool = False) -> Dict[str, Any]:
+    """Show active/local sessions and usage. discover=true lists account sessions via API; no browser/compute."""
+    return agent.status(discover=discover)
 
 
-@_tool()
-def kaggle_logs(slug: Optional[str] = None, limit: int = 50,
-                session_id: Optional[int] = None, timeout: float = 30.0,
-                wait_for_logs_url_seconds: int = 5) -> List[Dict[str, Any]]:
-    """Read up to limit log events by notebook slug or interactive session_id."""
-    events = []
-    if limit <= 0:
-        return events
-    if slug is not None and session_id is not None:
-        raise ValueError("Provide exactly one of slug or session_id for logs")
-    kwargs = {"timeout": timeout, "wait_for_logs_url_seconds": wait_for_logs_url_seconds}
-    stream = _client().logs_stream(session_id=session_id, **kwargs) if session_id is not None else _client().logs_stream(slug, **kwargs)
-    try:
-        for event in stream:
-            events.append(event)
-            if len(events) >= limit:
-                break
-    finally:
-        stream.close()
-    return events
+@tool(read_only=True)
+def kaggle_notebooks(search: Optional[str] = None, user: Optional[str] = None, page: int = 1, limit: int = 10) -> Dict[str, Any]:
+    """Find existing notebooks. No search/user lists yours; returns compact refs for open(slug)."""
+    return agent.notebooks(search, user, page, limit)
 
 
-# ----------------------------------------------------------------------
-# tools inside a live session (pass jupyter_url from session create)
-# ----------------------------------------------------------------------
+@tool(destructive=True)
+def kaggle_settings(slug: Optional[str] = None,
+                    persistence: Optional[Literal["none", "files", "variables", "variables_and_files"]] = None,
+                    quota: bool = False) -> Dict[str, Any]:
+    """Read native persistence for active notebook or slug; quota=true also reads GPU/TPU usage. Supply persistence to change and verify it. Disabling persistence may discard saved state. Web write auth may require one-time CLI setup; never opens a browser from MCP."""
+    return agent.settings(slug=slug, persistence=persistence, quota=quota)
 
 
-@_tool()
-def kaggle_exec(url: str, code: str, timeout: float = 300.0) -> Dict[str, Any]:
-    """Execute Python code in the session; returns status/stdout/outputs/error."""
-    return _tools(url).execute(code, timeout=timeout)
+@tool()
+def kaggle_open(slug: Optional[str] = None, session_id: Optional[int] = None, accelerator: str = "cpu",
+                internet: bool = False, persistence: Optional[Literal["none", "files", "variables", "variables_and_files"]] = None,
+                mode: Literal["auto", "connect", "create"] = "auto", wait: float = 2) -> Dict[str, Any]:
+    """Fetch Jupyter URL internally and remember active session; no URL input/output. auto discovers latest session, creates CPU if closed/absent; connect never creates; create explicitly allocates. Or reconnect by session_id. Poll returned job. Options apply only to creation; omit persistence to preserve."""
+    return agent.open(slug, session_id=session_id, accelerator=accelerator, internet=internet, persistence=persistence, mode=mode, wait=wait)
 
 
-@_tool()
-def kaggle_kernels_list(url: str) -> List[Dict[str, Any]]:
-    """List jupyter kernels alive in the session."""
-    return _tools(url).list_kernels()
+@tool(destructive=True)
+def kaggle_run(code: str, session: Optional[str] = None, timeout: float = 300, wait: float = 2) -> Dict[str, Any]:
+    """Run Python once in active session (or sN). Returns compact output or job id; poll job, never resubmit. timeout is execution deadline; wait=0..20 controls tool response. Variables persist between calls."""
+    return agent.run(code, session=session, timeout=timeout, wait=wait)
 
 
-@_tool()
-def kaggle_files_list(url: str, path: str = "/") -> List[Dict[str, Any]]:
-    """List files in the session working dir (/kaggle/working)."""
-    return _tools(url).list_files(path).get("content", [])
+@tool(read_only=True)
+def kaggle_job(id: str, wait: float = 2, offset: int = 0, max_chars: int = 6000) -> Dict[str, Any]:
+    """Wait/read existing task; no re-execution. wait=0..20, max_chars=1..20000. Use next_offset to read more output. Completed results retained for 64 jobs; running output is available after completion."""
+    return agent.job(id, wait=wait, offset=offset, max_chars=max_chars)
 
 
-@_tool()
-def kaggle_file_get(url: str, remote: str, local: str) -> Dict[str, str]:
-    """Download a file from the session to the local machine."""
-    return {"saved": _tools(url).get_file(remote, local)}
+@tool(destructive=True)
+def kaggle_files(action: Literal["list", "read", "write", "upload", "download", "delete"] = "list", path: str = "/",
+                 local: Optional[str] = None, text: Optional[str] = None, session: Optional[str] = None,
+                 offset: int = 0, limit: Optional[int] = None) -> Dict[str, Any]:
+    """Session files, paths relative to /kaggle/working. list/read paginate (default 50 items/6000 chars); read text <=2MB. write takes text; upload/download need absolute local path; delete removes remote path. Writes return acknowledgments only."""
+    return agent.files(action, path, local=local, text=text, session=session, offset=offset, limit=limit)
 
 
-@_tool()
-def kaggle_file_put(url: str, local: str, remote: Optional[str] = None) -> Dict[str, str]:
-    """Upload a local file into the session working dir."""
-    return {"saved": _tools(url).put_file(local, remote)}
+@tool(destructive=True)
+def kaggle_notebook(action: Literal["list", "read", "append", "replace", "delete"], path: str,
+                    index: Optional[int] = None, source: Optional[str] = None, cell_type: Literal["code", "markdown"] = "code",
+                    session: Optional[str] = None, offset: int = 0, limit: Optional[int] = None) -> Dict[str, Any]:
+    """Edit session .ipynb cells without full JSON. read/replace/delete need zero-based index; append/replace need source. list/read paginate (default 50 cells/6000 chars); editing does not execute cells or Save Version."""
+    return agent.notebook(action, path, index=index, source=source, cell_type=cell_type, session=session, offset=offset, limit=limit)
 
 
-@_tool()
-def kaggle_file_delete(url: str, remote: str) -> Dict[str, str]:
-    """Delete a file in the session working dir."""
-    _tools(url).delete_file(remote)
-    return {"deleted": remote}
+@tool(destructive=True)
+def kaggle_stop(session: Optional[str] = None) -> Dict[str, Any]:
+    """Stop active session (or sN) and release compute. Can cancel running code. Repeated stop is harmless."""
+    return agent.stop(session=session)
 
 
-# ----------------------------------------------------------------------
-# notebook editing in session
-# ----------------------------------------------------------------------
-
-
-@_tool()
-def kaggle_notebook_cells(url: str, path: str) -> List[Dict[str, Any]]:
-    """List cells of a notebook in the session: [{index, type, first_line}]."""
-    return _tools(url).list_cells(path)
-
-
-@_tool()
-def kaggle_notebook_get_cell(url: str, path: str, index: int) -> Dict[str, Any]:
-    """Read one cell's source from a session notebook."""
-    return {"index": index, "source": _tools(url).get_cell(path, index)}
-
-
-@_tool()
-def kaggle_notebook_append(url: str, path: str, code: str, cell_type: str = "code") -> Dict[str, Any]:
-    """Append a cell to a notebook in the session (code or markdown)."""
-    _tools(url).append_cell(path, code, cell_type=cell_type)
-    return {"appended": cell_type, "source": code}
-
-
-@_tool()
-def kaggle_notebook_set_cell(url: str, path: str, index: int, code: str) -> Dict[str, Any]:
-    """Replace a notebook cell's source in the session."""
-    _tools(url).set_cell(path, index, code)
-    return {"index": index, "source": code}
-
-
-@_tool()
-def kaggle_notebook_delete_cell(url: str, path: str, index: int) -> Dict[str, Any]:
-    """Delete a cell from a notebook in the session."""
-    _tools(url).delete_cell(path, index)
-    return {"deleted": index}
-
-
-@_tool()
-def kaggle_notebook_get(url: str, path: str) -> Dict[str, Any]:
-    """Read the full nbformat JSON of a notebook in the session."""
-    return _tools(url).get_notebook(path)
-
-
-@_tool()
-def kaggle_notebook_save(url: str, path: str, notebook: Dict[str, Any]) -> Dict[str, Any]:
-    """Write a full nbformat JSON back into the session."""
-    _tools(url).save_notebook(notebook, path)
-    return {"saved": path}
-
-
-# ----------------------------------------------------------------------
-# snapshot / restore (persistence workaround)
-# ----------------------------------------------------------------------
-
-
-@_tool()
-def kaggle_snapshot(url: str, local_dir: str) -> Dict[str, Any]:
-    """Download the whole session working dir to local_dir (file persistence)."""
-    return {"files": _tools(url).snapshot(local_dir)}
-
-
-@_tool()
-def kaggle_restore(url: str, local_dir: str) -> Dict[str, Any]:
-    """Upload local_dir files back into the session working dir."""
-    return {"files": _tools(url).restore(local_dir)}
-
-
-# ----------------------------------------------------------------------
-# full kagglesdk passthrough
-# ----------------------------------------------------------------------
-
-
-@_tool()
-def kaggle_raw(service_method: str, args_json: str = "{}") -> Any:
-    """Call ANY kagglesdk service method.
-
-    Args:
-        service_method: "service.path.method_name", e.g.
-            "kernels.kernels_api_client.list_kernels",
-            "datasets.dataset_api_client.list_datasets",
-            "competitions.competition_api_client.list_competitions",
-            "models.model_api_client.list_models".
-        args_json: JSON object of snake_case request fields, e.g. {"user": "janedoe"}.
-    """
-    service_path, _, method = service_method.rpartition(".")
-    if not service_path:
-        raise ValueError("service_method must be 'service.path.method'")
-    return _client().raw(service_path, method, json.loads(args_json or "{}"))
-
-
-@_tool()
-def kaggle_raw_services() -> Dict[str, List[str]]:
-    """Enumerate every kagglesdk service client and its methods (for discovery)."""
-    return _client().raw_services()
-
-
-def serve() -> None:
-    """Run the MCP server over stdio."""
+def serve():
     mcp.run()
 
 
