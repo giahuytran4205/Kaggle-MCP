@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kaggle-extend-api"
+version = "0.1.0"
+description = "Extended Kaggle API: interactive notebook sessions (create/stop/tools) with a live Jupyter server URL, authenticated like the kaggle CLI."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "kagglesdk>=0.1.30",
+    "requests>=2.31",
+    "websocket-client>=1.7",
+    "mcp>=1.2.0,<3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+web-login = ["playwright>=1.50,<2", "browser-cookie3>=0.20,<1"]
+browser-cookies = ["browser-cookie3>=0.20,<1"]
+
+[project.scripts]
+kaggle-ext = "kaggle_extend_api.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kaggle_extend_api"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
