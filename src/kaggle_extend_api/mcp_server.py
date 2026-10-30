@@ -1,11 +1,15 @@
 """Default MCP: nine small tools, stateful sessions and bounded task replies."""
 
 import json
+import os
+import threading
 from functools import wraps
 from typing import Any, Dict, Literal, Optional
 
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from kaggle_extend_api.agent import KaggleAgent, error_detail
+from kaggle_extend_api.errors import AuthenticationError
+from kaggle_extend_api.oauth import OAuthLogin
 try:
     from mcp.server.mcpserver import MCPServer
 except ModuleNotFoundError as exc:
@@ -23,9 +27,21 @@ mcp = MCPServer("kaggle-extend-api", instructions=(
     "Use kaggle_stop when finished to release compute. All paths are relative to /kaggle/working. "
     "Jobs live in this process. Session ids are cached outside the repo; open(slug) reconnects after restart. "
     "If discovery cannot confirm absence, request mode=create explicitly to allocate. "
-    "Account-wide discovery and persistence writes may require one-time web authentication."
+    "Missing SDK credentials automatically start browser OAuth; poll kaggle_status until login completes, then retry the original call. "
+    "kaggle_status(login=true) also starts/reuses login. No manual API key is needed. "
+    "Account-wide discovery and persistence writes may require separate web authentication."
 ))
 agent = KaggleAgent()
+_login = None
+_login_lock = threading.Lock()
+
+
+def _start_login():
+    global _login
+    with _login_lock:
+        if _login is None or _login.status()["status"] != "pending":
+            _login = OAuthLogin()
+        return _login.start()
 
 
 def tool(*, read_only=False, destructive=False):
@@ -37,18 +53,42 @@ def tool(*, read_only=False, destructive=False):
                 # pretty text + structuredContent result wrapper.
                 return json.dumps(function(*args, **kwargs), ensure_ascii=False, separators=(",", ":"))
             except Exception as exc:
+                if (isinstance(exc, AuthenticationError) and agent._client_value is None
+                        and os.environ.get("KAGGLE_EXT_AUTO_LOGIN", "1") != "0"):
+                    try:
+                        login = _start_login()
+                        detail = {"code": "authentication_pending", "message": "Sign in to Kaggle in the browser; no manual API key is required.",
+                                  "login": login, "next_action": "Poll kaggle_status, then retry this call after login is authenticated. No compute was created or code executed."}
+                    except Exception:
+                        detail = error_detail(exc)
+                else:
+                    detail = error_detail(exc)
                 return CallToolResult(isError=True, content=[TextContent(type="text", text=json.dumps(
-                    error_detail(exc), ensure_ascii=False, separators=(",", ":")))])
+                    detail, ensure_ascii=False, separators=(",", ":")))])
         return mcp.tool(structured_output=False,
                         annotations=ToolAnnotations(readOnlyHint=read_only, destructiveHint=destructive,
                                                     openWorldHint=True))(call)
     return register
 
 
-@tool(read_only=True)
-def kaggle_status(discover: bool = False) -> Dict[str, Any]:
-    """Show active/local sessions and usage. discover=true lists account sessions via API; no browser/compute."""
-    return agent.status(discover=discover)
+@tool()
+def kaggle_status(discover: bool = False, login: bool = False) -> Dict[str, Any]:
+    """Show active/local sessions and pending login. login=true reuses credentials or starts browser OAuth; no manual key. Poll this tool after consent, then retry the original call. discover=true lists account sessions via API; no compute."""
+    login_result = None
+    if login:
+        from kaggle_extend_api.auth import resolve_auth
+        try:
+            context, _ = resolve_auth()
+            login_result = {"status": "authenticated", "mode": context.mode, "username": context.username, "reused": True}
+        except AuthenticationError:
+            login_result = _start_login()
+    elif _login is not None:
+        login_result = _login.status()
+    pending = login_result and login_result["status"] == "pending"
+    result = agent.status(discover=discover and not pending)
+    if login_result:
+        result["login"] = login_result
+    return result
 
 
 @tool(read_only=True)

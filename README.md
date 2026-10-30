@@ -51,6 +51,45 @@ pip install -e .
 Requires Python 3.10 or newer. The MCP server supports official SDK 1.x
 (`FastMCP`) and 2.x (`MCPServer`).
 
+## Sign in once, without an API key
+
+```powershell
+kaggle-ext auth login
+```
+
+This opens Kaggle OAuth in your normal Chrome profile (or the default browser
+if Chrome is unavailable). Sign in and approve access on Kaggle; the local
+callback automatically receives and verifies the authorization code, then
+saves refreshable credentials to `~/.kaggle/credentials.json`, shared with
+`kaggle auth login`. No extension, downloaded key, copied token, or notebook
+browser tab is needed. Existing credentials are reused and OAuth access tokens
+are refreshed five minutes before expiry.
+
+The installed Codex MCP starts this flow automatically when a call has no
+usable SDK credentials. It returns `authentication_pending` immediately so the
+tool does not hang or corrupt stdio. After consent, poll `kaggle_status` until
+`login.status` is `authenticated`, then retry the original call. You can also
+start/reuse login with `kaggle_status(login=true)`. The MCP still has 9 tools.
+Set `KAGGLE_EXT_AUTO_LOGIN=0` to disable automatic browser opening on headless
+machines; explicit login remains available. Each pending flow expires after
+five minutes and is reused across repeated calls.
+
+`kaggle-ext auth login --force` signs in again. `--no-launch-browser` prints a
+link for you to open while the command waits for its local callback. The
+browser must reach localhost on the machine running the command. Programmatic
+setup is available with `from kaggle_extend_api import login; login()`.
+Manual `KAGGLE_API_TOKEN` and legacy keys remain optional compatibility inputs;
+an explicit environment token keeps precedence over saved OAuth credentials.
+
+OAuth uses the same `resources.admin:*` default scope as the official CLI.
+It authenticates the public API; it does **not** provide the web session cookie
+required by some editor RPCs, such as changing persistence. Use `auth web-auto`
+for that separate setup. The MCP never starts another OAuth login merely
+because a web-only RPC rejected an already initialized SDK client.
+
+References: [Kaggle CLI authentication](https://github.com/Kaggle/kaggle-cli/blob/main/skills/references/auth.md)
+and [Kaggle OAuth documentation](https://www.kaggle.com/docs/api).
+
 ## API for AI agents
 
 Use `KaggleAgent` for everyday work. It remembers the active session, resolves
@@ -212,7 +251,7 @@ The MCP server exposes **9 tools**:
 
 | Tool | Use |
 | --- | --- |
-| `kaggle_status` | Active sessions and usage; `discover=true` queries account sessions |
+| `kaggle_status` | Active sessions/login progress; `login=true` starts/reuses OAuth; `discover=true` queries account sessions |
 | `kaggle_notebooks` | Find notebook refs; defaults to yours |
 | `kaggle_open` | Discover/connect/create and select active session; no Jupyter URL argument |
 | `kaggle_run` | Run code once; short reply or job id |
@@ -239,7 +278,7 @@ and `next_action`; input failures use MCP `isError`. Job failures are reported
 in `status="error"` rather than losing the job/session reference. Responses use
 one compact JSON text block, without duplicated `structuredContent`.
 
-Version 0.2.0 provides this interface. The previous 0.1.0 26-tool MCP is
+Version 0.2.1 adds automatic OAuth login to this interface. The previous 0.1.0 26-tool MCP is
 preserved only in Git commit `21e7aa6`.
 The current server has one interface: no legacy tools or profile switch.
 Both `kaggle-ext mcp` and `python -m kaggle_extend_api.mcp_server` start the

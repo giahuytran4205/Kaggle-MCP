@@ -13,6 +13,7 @@ Resolution order (first hit wins), matching kagglesdk / kaggle CLI behaviour:
 import os
 import json
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from kagglesdk.kaggle_client import KaggleClient
@@ -22,6 +23,17 @@ from kaggle_extend_api.errors import AuthenticationError
 
 DEFAULT_CREDENTIALS_FILE = "~/.kaggle/credentials.json"
 DEFAULT_KAGGLE_JSON = "~/.kaggle/kaggle.json"
+
+
+def _access_token(credentials):
+    # Some SDK versions check expiry 30 minutes AFTER actual expiration.
+    expiration = getattr(credentials, "_access_token_expiration", None)
+    if isinstance(expiration, datetime):
+        if expiration.tzinfo is None:
+            expiration = expiration.replace(tzinfo=timezone.utc)
+        if expiration <= datetime.now(timezone.utc) + timedelta(minutes=5):
+            credentials.refresh_access_token()
+    return credentials.get_access_token()
 
 
 @dataclass
@@ -36,7 +48,7 @@ class AuthContext:
     def get_access_token(self) -> Optional[str]:
         """Return a live bearer token, refreshing it first when needed."""
         if self.credentials is not None:
-            token = self.credentials.get_access_token()
+            token = _access_token(self.credentials)
             if token:
                 return token
         return self.api_token
@@ -85,7 +97,7 @@ def resolve_auth(
     if creds is not None:
         token = None
         try:
-            token = creds.get_access_token()  # refreshes + saves when expired
+            token = _access_token(creds)  # refreshes + saves before expiry
         except Exception:  # noqa: BLE001 - fall through to other auth modes
             token = None
         if token:
@@ -108,7 +120,7 @@ def resolve_auth(
             pass
 
     raise AuthenticationError(
-        "No Kaggle credentials found. Provide KAGGLE_API_TOKEN, run `kaggle auth login` "
-        "(writes ~/.kaggle/credentials.json), or place ~/.kaggle/kaggle.json "
-        "(username/key)."
+        "No usable Kaggle login found. Run `kaggle-ext auth login` (or `kaggle auth login`) "
+        "to sign in through your browser; no manual API key is needed. "
+        "Existing OAuth credentials, KAGGLE_API_TOKEN and legacy kaggle.json remain supported."
     )

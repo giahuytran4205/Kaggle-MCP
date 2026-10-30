@@ -1,5 +1,42 @@
 # API / MCP verification — updated 2026-10-30
 
+## Automatic OAuth login — version 0.2.1, 2026-10-30
+
+Added `kaggle-ext auth login` and exported `login()` for browser OAuth using
+the SDK's authorization URL builder/client id, CLI-equivalent default scope,
+PKCE/state, and shared `~/.kaggle/credentials.json` format. It prefers normal
+Chrome, receives a loopback callback automatically, verifies tokens through
+introspection and atomically saves only verified credentials. Existing login
+is reused; manual keys and token copying are unnecessary. A fixed callback
+deadline closes the listener. Invalid state/favicon requests do not abort
+login, and callback codes/tokens are not logged or emitted in tool results.
+
+MCP starts a single background OAuth flow when initial credential resolution
+fails, returns `authentication_pending`, and exposes progress through the
+existing `kaggle_status` tool. `kaggle_status(login=true)` explicitly starts or
+reuses login. The tool count remains 9; no browser is opened on an editor web
+authentication failure after SDK initialization. Set `KAGGLE_EXT_AUTO_LOGIN=0`
+to disable implicit browser opening. OAuth does not supply editor web cookies;
+`auth web-auto` remains the separate path for persistence writes/account lists.
+
+Fixed preemptive OAuth renewal: the tested SDK versions' expiry check permits
+stale tokens until 30 minutes after expiry. The wrapper now refreshes five
+minutes before expiry, including before updating an existing SDK HTTP session.
+
+**167 tests passed on both MCP 2.3.0 / kagglesdk 0.1.37 and MCP 1.26.0 /
+kagglesdk 0.1.30.** New coverage includes real loopback callbacks, PKCE exchange,
+CLI-format loading, invalid state, denial, callback timeout/listener cleanup,
+verification failure preserving existing credentials, reuse and browser
+fallback, preemptive refresh, and a real stdio subprocess resuming notebook
+calls after a synthetic OAuth callback. Token exchange/consent are synthetic
+in those tests; no replacement grant was created on the user's live account.
+
+The installed Codex command was exercised from outside the repository with
+version 0.2.1: `kaggle_status(login=true)` returned authenticated OAuth reuse,
+all 9 tools were discovered, and `kaggle_notebooks` succeeded using the user's
+existing OAuth login. No API key was requested, no redundant browser was opened,
+and no compute was allocated. Editable package reinstall and compilation passed.
+
 ## Agent API and compact MCP — 2026-10-30
 
 The `kaggle-ext mcp` server now exposes 9 stateful tools. Per the user's request,

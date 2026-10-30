@@ -243,6 +243,11 @@ def cmd_auth_whoami(args) -> None:
     _print_json(info)
 
 
+def cmd_auth_login(args) -> None:
+    from kaggle_extend_api.oauth import login
+    _print_json(login(force=args.force, no_launch_browser=args.no_launch_browser, timeout=args.timeout))
+
+
 def cmd_auth_web_configure(args) -> None:
     from pathlib import Path
     from kaggle_extend_api.web_auth import save_cookie_location
@@ -291,8 +296,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_auth_whoami)
 
-    p = add("auth", "configure web authentication for calls without a notebook browser tab")
+    p = add("auth", "sign in through Kaggle OAuth or configure editor web authentication")
     a = p.add_subparsers(dest="auth_cmd", required=True)
+    p = a.add_parser("login", help="Kaggle CLI-compatible browser OAuth; no manual key")
+    p.add_argument("--force", action="store_true", help="sign in again instead of reusing existing credentials")
+    p.add_argument("--no-launch-browser", action="store_true", help="print login link and receive the local browser callback")
+    p.add_argument("--timeout", type=float, default=300)
+    p.set_defaults(func=cmd_auth_login)
     p = a.add_parser("web-configure", help="verify a cookie export and remember its path outside the project")
     p.add_argument("--cookies-file", required=True)
     p.add_argument("--slug", required=True, help="notebook used for an unchanged-mode write-auth check")

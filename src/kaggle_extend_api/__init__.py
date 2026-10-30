@@ -28,10 +28,12 @@ from kaggle_extend_api.errors import (
 from kaggle_extend_api.session import KernelSession
 from kaggle_extend_api.tools import JupyterTools, parse_channels_url
 from kaggle_extend_api.agent import KaggleAgent
+from kaggle_extend_api.oauth import login
 
 __all__ = [
     "KaggleSessionClient",
     "KaggleAgent",
+    "login",
     "KernelSession",
     "JupyterTools",
     "parse_channels_url",

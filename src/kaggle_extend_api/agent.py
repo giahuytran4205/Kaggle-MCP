@@ -28,7 +28,7 @@ def error_detail(exc):
         return exc.detail
     if isinstance(exc, AuthenticationError):
         return {"code": "authentication_required", "message": "Kaggle authentication is unavailable or rejected.",
-                "next_action": "Configure Kaggle SDK credentials. For persistence writes run kaggle-ext auth web-auto --slug owner/notebook once outside MCP; no extension is needed."}
+                "next_action": "Sign in with kaggle_status(login=true) or kaggle-ext auth login; no manual API key. If SDK login already works and only editor/persistence RPCs fail, run kaggle-ext auth web-auto --slug owner/notebook once for separate web authentication."}
     if isinstance(exc, (KaggleExtendError, ValueError, OSError, IndexError)):
         # Upstream errors can contain signed proxy URLs. Never expose them.
         message = re.sub(r"(?:https?|wss?)://[^\s\"'<>]+", "<url>", str(exc))[:1000]
