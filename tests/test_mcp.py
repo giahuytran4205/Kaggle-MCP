@@ -64,9 +64,9 @@ def stdio_client():
 
 def test_stdio_discovery_and_validation(stdio_client):
     tools = stdio_client.request('tools/list', {})['tools']
-    assert len(tools) == 9
+    assert len(tools) == 10
     names = {t['name'] for t in tools}
-    assert {'kaggle_open', 'kaggle_run', 'kaggle_job', 'kaggle_settings'} <= names
+    assert {'kaggle_open', 'kaggle_run', 'kaggle_job', 'kaggle_accounts'} <= names
     assert not {'kaggle_exec', 'kaggle_session_create', 'kaggle_raw'} & names
     assert all('url' not in t['inputSchema'].get('properties', {}) for t in tools)
     invalid = stdio_client.request('tools/call', {'name': 'kaggle_run', 'arguments': {}})
@@ -79,4 +79,4 @@ def test_stdio_discovery_and_validation(stdio_client):
 def test_stdio_error_does_not_break_followup_calls(stdio_client):
     result = stdio_client.request('tools/call', {'name': 'kaggle_job', 'arguments': {'id': 'unknown'}})
     assert result['isError']
-    assert len(stdio_client.request('tools/list', {})['tools']) == 9
+    assert len(stdio_client.request('tools/list', {})['tools']) == 10

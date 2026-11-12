@@ -29,11 +29,15 @@ from kaggle_extend_api.session import KernelSession
 from kaggle_extend_api.tools import JupyterTools, parse_channels_url
 from kaggle_extend_api.agent import KaggleAgent
 from kaggle_extend_api.oauth import login
+from kaggle_extend_api.accounts import logout, list_accounts, use as use_account
 
 __all__ = [
     "KaggleSessionClient",
     "KaggleAgent",
     "login",
+    "logout",
+    "list_accounts",
+    "use_account",
     "KernelSession",
     "JupyterTools",
     "parse_channels_url",

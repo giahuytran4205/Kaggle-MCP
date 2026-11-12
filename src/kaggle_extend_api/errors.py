@@ -9,6 +9,10 @@ class AuthenticationError(KaggleExtendError):
     """No usable Kaggle credentials were found."""
 
 
+class LoginRequired(AuthenticationError):
+    """Missing/revoked refresh credentials; a new browser consent is needed."""
+
+
 class SessionError(KaggleExtendError):
     """A kernel-session lifecycle call failed (create/stop/poll/quota/...)."""
 

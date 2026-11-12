@@ -1,15 +1,9 @@
-"""Small, atomic session-id cache outside the repository; contains no URLs/tokens.
-
-The web account list remains authoritative. This cache lets SDK-created
-sessions be reconnected after an MCP restart without web login. A missing cache
-entry is never proof that no other browser/API session exists.
-"""
-
+"""Atomic account-scoped session ids outside the repo; no signed URLs/tokens."""
 import json
 import os
-import tempfile
 import threading
 from pathlib import Path
+from kaggle_extend_api.storage import atomic_json, file_lock
 
 _lock = threading.Lock()
 
@@ -26,33 +20,19 @@ def _read():
         return {}
 
 
-def lookup(slug):
+def lookup(slug, account="default"):
     with _lock:
-        value = _read().get(slug)
+        value = _read().get(account + ":" + slug)
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
-def remember(slug, session_id):
-    """Best effort after creation: a disk error must not lose a live session id."""
-    staged = None
+def remember(slug, session_id, account="default"):
+    """Best effort: disk failure must not lose a newly created session id."""
     try:
-        with _lock:
-            path = cache_path()
+        with _lock, file_lock(cache_path()):
             data = _read()
-            data[slug] = int(session_id)
-            data = dict(list(data.items())[-100:])
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                             prefix="kea_sessions_", suffix=".tmp", delete=False) as file:
-                staged = Path(file.name)
-                json.dump(data, file)
-            os.replace(staged, path)
+            data[account + ":" + slug] = int(session_id)
+            atomic_json(cache_path(), dict(list(data.items())[-100:]))
         return True
     except OSError:
         return False
-    finally:
-        if staged is not None:
-            try:
-                staged.unlink(missing_ok=True)
-            except OSError:
-                pass

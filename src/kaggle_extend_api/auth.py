@@ -18,14 +18,17 @@ from typing import Optional
 
 from kagglesdk.kaggle_client import KaggleClient
 from kagglesdk.kaggle_creds import KaggleCredentials
+from kaggle_extend_api.credentials import RefreshCredentials
 
-from kaggle_extend_api.errors import AuthenticationError
+from kaggle_extend_api.errors import AuthenticationError, LoginRequired
 
 DEFAULT_CREDENTIALS_FILE = "~/.kaggle/credentials.json"
 DEFAULT_KAGGLE_JSON = "~/.kaggle/kaggle.json"
 
 
 def _access_token(credentials):
+    if isinstance(credentials, RefreshCredentials):
+        return credentials.get_access_token()
     # Some SDK versions check expiry 30 minutes AFTER actual expiration.
     expiration = getattr(credentials, "_access_token_expiration", None)
     if isinstance(expiration, datetime):
@@ -59,6 +62,7 @@ def resolve_auth(
     username: Optional[str] = None,
     password: Optional[str] = None,
     verbose: bool = False,
+    account: Optional[str] = None,
 ) -> tuple:
     """Resolve credentials kaggle-CLI style.
 
@@ -70,10 +74,13 @@ def resolve_auth(
     def bearer(token: str) -> tuple:
         return AuthContext(mode="api-token", api_token=token), {"api_token": token, "verbose": verbose}
 
+    from kaggle_extend_api import accounts
+    selected_account = accounts.account_name(account or accounts.selected())
+    accounts.ensure_enabled(selected_account)
     if api_token:
         return bearer(api_token)
 
-    env_token = os.environ.get("KAGGLE_API_TOKEN")
+    env_token = os.environ.get("KAGGLE_API_TOKEN") if selected_account == "default" else None
     if env_token:
         return bearer(env_token)
 
@@ -83,14 +90,15 @@ def resolve_auth(
         }
 
     # OAuth credentials.json from `kaggle auth login` (new CLI).
-    credentials_path = os.path.expanduser(DEFAULT_CREDENTIALS_FILE)
+    credentials_path = accounts.credential_path(selected_account)
     if os.path.exists(credentials_path):
         # A bootstrap client is needed only to run the refresh call itself.
         bootstrap = KaggleClient(verbose=False)
         try:
-            creds = KaggleCredentials.load(bootstrap, credentials_path)
-        except (OSError, ValueError, TypeError, AttributeError):
-            # The SDK assumes the decoded credentials JSON is an object.
+            creds = RefreshCredentials.load(bootstrap, credentials_path)
+        except OSError:
+            raise AuthenticationError("Cannot read OAuth credentials; check local file access before retrying") from None
+        except (ValueError, TypeError, AttributeError):
             creds = None
     else:
         creds = None
@@ -98,8 +106,8 @@ def resolve_auth(
         token = None
         try:
             token = _access_token(creds)  # refreshes + saves before expiry
-        except Exception:  # noqa: BLE001 - fall through to other auth modes
-            token = None
+        except AuthenticationError:
+            raise  # Network failures must not switch accounts or start a login.
         if token:
             return (
                 AuthContext(mode="oauth", username=creds.get_username(), credentials=creds),
@@ -108,7 +116,7 @@ def resolve_auth(
 
     # Classic kaggle.json (basic auth) or explicit username/password.
     kaggle_json = os.path.expanduser(DEFAULT_KAGGLE_JSON)
-    if os.path.exists(kaggle_json):
+    if selected_account == "default" and os.path.exists(kaggle_json):
         try:
             with open(kaggle_json, encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -119,7 +127,7 @@ def resolve_auth(
         except (OSError, ValueError):
             pass
 
-    raise AuthenticationError(
+    raise LoginRequired(
         "No usable Kaggle login found. Run `kaggle-ext auth login` (or `kaggle auth login`) "
         "to sign in through your browser; no manual API key is needed. "
         "Existing OAuth credentials, KAGGLE_API_TOKEN and legacy kaggle.json remain supported."

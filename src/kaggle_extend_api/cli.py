@@ -11,7 +11,6 @@ from kaggle_extend_api import (
 )
 from kaggle_extend_api.accelerators import MACHINE_SHAPES
 from kaggle_extend_api.errors import KaggleExtendError
-from kaggle_extend_api.persistence import PERSISTENCE_MODES
 
 
 def _print_json(obj) -> None:
@@ -34,7 +33,7 @@ def _tools_from_url(url: str) -> JupyterTools:
 
 
 def cmd_session_create(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
+    client = KaggleSessionClient(verbose=args.verbose, account=getattr(args, "account", None))
     session = client.create_session(
         args.slug,
         kernel_type=args.type,
@@ -42,7 +41,6 @@ def cmd_session_create(args) -> None:
         accelerator=args.accelerator,
         docker_image=args.docker_image,
         enable_internet=args.internet,
-        persistence=args.persistence,
         wait=not args.no_wait,
         timeout=args.timeout,
     )
@@ -60,7 +58,7 @@ def cmd_session_create(args) -> None:
 
 
 def cmd_session_wait(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
+    client = KaggleSessionClient(verbose=args.verbose, account=getattr(args, "account", None))
     # wait_session needs a KernelSession; build a transient one for output.
     from kaggle_extend_api.session import KernelSession
 
@@ -75,7 +73,7 @@ def cmd_session_wait(args) -> None:
 
 
 def cmd_session_stop(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
+    client = KaggleSessionClient(verbose=args.verbose, account=getattr(args, "account", None))
     result = client.stop_session(args.session_id)
     if args.json:
         _print_json(result)
@@ -84,7 +82,7 @@ def cmd_session_stop(args) -> None:
 
 
 def cmd_session_status(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
+    client = KaggleSessionClient(verbose=args.verbose, account=getattr(args, "account", None))
     user, slug = client._normalize_slug(args.slug).split("/", 1)
     result = client.session_status(user, slug)
     if args.json:
@@ -95,19 +93,12 @@ def cmd_session_status(args) -> None:
 
 
 def cmd_session_quota(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
+    client = KaggleSessionClient(verbose=args.verbose, account=getattr(args, "account", None))
     _print_json(client.quota())
 
 
-def cmd_session_persistence(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
-    result = (client.get_persistence(args.slug) if args.mode is None
-              else client.set_persistence(args.slug, args.mode))
-    _print_json(result)
-
-
 def cmd_session_logs(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
+    client = KaggleSessionClient(verbose=args.verbose, account=getattr(args, "account", None))
     for event in client.logs_stream(args.slug, session_id=args.session_id, version=args.version):
         line = event.get("data", "")
         if line:
@@ -221,7 +212,7 @@ def cmd_tool_snapshot(args) -> None:
 
 
 def cmd_raw(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
+    client = KaggleSessionClient(verbose=args.verbose, account=getattr(args, "account", None))
     if args.list_services:
         _print_json(client.raw_services())
         return
@@ -238,42 +229,29 @@ def cmd_mcp(_args) -> None:
 
 
 def cmd_auth_whoami(args) -> None:
-    client = KaggleSessionClient(verbose=args.verbose)
+    client = KaggleSessionClient(verbose=args.verbose, account=getattr(args, "account", None))
     info = {"mode": client.auth.mode, "username": client.auth.username}
     _print_json(info)
 
 
 def cmd_auth_login(args) -> None:
     from kaggle_extend_api.oauth import login
-    _print_json(login(force=args.force, no_launch_browser=args.no_launch_browser, timeout=args.timeout))
+    _print_json(login(account=args.account, force=args.force, no_launch_browser=args.no_launch_browser, timeout=args.timeout))
 
 
-def cmd_auth_web_configure(args) -> None:
-    from pathlib import Path
-    from kaggle_extend_api.web_auth import save_cookie_location
-
-    location = str(Path(args.cookies_file).expanduser().resolve(strict=True))
-    client = KaggleSessionClient(web_cookies_file=location)
-    result = client.check_persistence_auth(args.slug)
-    # Save only after the real write-authentication check succeeds.
-    result["config_file"] = save_cookie_location(location)
-    _print_json(result)
+def cmd_auth_accounts(_args):
+    from kaggle_extend_api.accounts import list_accounts
+    _print_json(list_accounts())
 
 
-def cmd_auth_web_status(_args) -> None:
-    from kaggle_extend_api.web_auth import web_auth_status
-    _print_json(web_auth_status())
+def cmd_auth_logout(args):
+    from kaggle_extend_api import accounts
+    _print_json(accounts.logout(args.account or accounts.selected()))
 
 
-def cmd_auth_web_login(args) -> None:
-    from kaggle_extend_api.web_login import login_web
-    _print_json(login_web(args.slug, channel=args.browser, isolated=args.isolated_profile,
-                         managed=args.managed_profile, timeout=args.timeout))
-
-
-def cmd_auth_web_auto(args) -> None:
-    from kaggle_extend_api.web_auth import auto_web_auth
-    _print_json(auto_web_auth(args.slug, browser=args.browser, interactive=not args.no_browser_login))
+def cmd_auth_use(args):
+    from kaggle_extend_api.accounts import use
+    _print_json(use(args.account))
 
 
 # -------------------------------------------------------------------- parser
@@ -286,6 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verbose_parent = argparse.ArgumentParser(add_help=False)
     verbose_parent.add_argument("--verbose", action="store_true", help="show raw API traffic")
+    verbose_parent.add_argument("--account", help="named Kaggle account (defaults to selected account)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add(name, help=None):
@@ -296,32 +275,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_auth_whoami)
 
-    p = add("auth", "sign in through Kaggle OAuth or configure editor web authentication")
+    p = add("auth", "login/logout and manage named Kaggle accounts")
     a = p.add_subparsers(dest="auth_cmd", required=True)
     p = a.add_parser("login", help="Kaggle CLI-compatible browser OAuth; no manual key")
+    p.add_argument("--account", help="save login under this account name (default shares Kaggle CLI credentials)")
     p.add_argument("--force", action="store_true", help="sign in again instead of reusing existing credentials")
     p.add_argument("--no-launch-browser", action="store_true", help="print login link and receive the local browser callback")
     p.add_argument("--timeout", type=float, default=300)
     p.set_defaults(func=cmd_auth_login)
-    p = a.add_parser("web-configure", help="verify a cookie export and remember its path outside the project")
-    p.add_argument("--cookies-file", required=True)
-    p.add_argument("--slug", required=True, help="notebook used for an unchanged-mode write-auth check")
-    p.set_defaults(func=cmd_auth_web_configure)
-    p = a.add_parser("web-status", help="show saved web-auth location without secrets")
-    p.set_defaults(func=cmd_auth_web_status)
-    p = a.add_parser("web-login", help="one-time Kaggle login; never opens a notebook")
-    p.add_argument("--slug", required=True, help="notebook id resolved by HTTP for unchanged-mode auth check")
-    p.add_argument("--browser", choices=["chrome", "msedge", "firefox"], default="chrome")
-    modes = p.add_mutually_exclusive_group()
-    modes.add_argument("--isolated-profile", action="store_true", help="use a temporary Playwright login context")
-    modes.add_argument("--managed-profile", action="store_true", help="automatically collect cookies using a dedicated persistent Chrome/Edge profile; no export or extension")
-    p.add_argument("--timeout", type=float, default=600, help="seconds to wait for login (default: 600)")
-    p.set_defaults(func=cmd_auth_web_login)
-    p = a.add_parser("web-auto", help="try SDK and existing browser login, then sign in once if needed")
-    p.add_argument("--slug", required=True)
-    p.add_argument("--browser", choices=["auto", "chrome", "edge", "firefox"], default="auto")
-    p.add_argument("--no-browser-login", action="store_true", help="fail instead of opening a login window")
-    p.set_defaults(func=cmd_auth_web_auto)
+    p = a.add_parser("accounts", help="list account names/usernames without tokens")
+    p.set_defaults(func=cmd_auth_accounts)
+    p = a.add_parser("logout", help="remove one local login; leaves remote compute running")
+    p.add_argument("--account")
+    p.set_defaults(func=cmd_auth_logout)
+    p = a.add_parser("use", help="select default account for future calls")
+    p.add_argument("--account", required=True)
+    p.set_defaults(func=cmd_auth_use)
 
     p = add("session", help="interactive session lifecycle")
     s = p.add_subparsers(dest="session_cmd", required=True)
@@ -339,8 +308,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-wait", action="store_true", help="do not wait for the server")
     p.add_argument("--timeout", type=float, default=600.0)
     p.add_argument("--json", action="store_true")
-    p.add_argument("--persistence", choices=list(PERSISTENCE_MODES),
-                   help="native persistence mode; omitted preserves notebook setting")
     p.set_defaults(func=cmd_session_create)
 
     p = s.add_parser("wait", parents=[verbose_parent], help="poll a create operation for its jupyter url")
@@ -359,10 +326,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_session_status)
 
-    p = s.add_parser("persistence", parents=[verbose_parent], help="read/set native notebook persistence")
-    p.add_argument("--slug", required=True)
-    p.add_argument("--mode", choices=list(PERSISTENCE_MODES), help="omit to read; changing needs web cookies")
-    p.set_defaults(func=cmd_session_persistence)
 
     p = s.add_parser("quota", parents=[verbose_parent], help="GPU/TPU weekly quota")
     p.set_defaults(func=cmd_session_quota)

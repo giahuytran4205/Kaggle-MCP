@@ -6,8 +6,12 @@ reattach with the numeric Kaggle session id returned by open/status.
 """
 
 import math
+import ast
 import re
 import threading
+import time
+import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -28,7 +32,7 @@ def error_detail(exc):
         return exc.detail
     if isinstance(exc, AuthenticationError):
         return {"code": "authentication_required", "message": "Kaggle authentication is unavailable or rejected.",
-                "next_action": "Sign in with kaggle_status(login=true) or kaggle-ext auth login; no manual API key. If SDK login already works and only editor/persistence RPCs fail, run kaggle-ext auth web-auto --slug owner/notebook once for separate web authentication."}
+                "next_action": "Use kaggle_accounts(action=login, account=...) for missing/revoked login. Temporary refresh/network failures keep credentials; retry without logging in again."}
     if isinstance(exc, (KaggleExtendError, ValueError, OSError, IndexError)):
         # Upstream errors can contain signed proxy URLs. Never expose them.
         message = re.sub(r"(?:https?|wss?)://[^\s\"'<>]+", "<url>", str(exc))[:1000]
@@ -88,6 +92,7 @@ class _Session:
     busy: Optional[str] = None
     tools: object = None
     create_attempted: bool = False
+    name: str = ""
 
 
 @dataclass
@@ -98,6 +103,44 @@ class _Job:
     done: threading.Event = field(default_factory=threading.Event)
     result: object = None
     error: object = None
+    name: str = ""
+    created_at: str = ""
+    started_at: str = ""
+    finished_at: str = ""
+    text: str = ""
+    base_offset: int = 0
+    events: list = field(default_factory=list)
+    execution: dict = field(default_factory=dict)
+    streamed: bool = False
+    changed: threading.Condition = field(default_factory=threading.Condition)
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _label(value):
+    value = re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-")[:48]
+    return value or "task"
+
+
+def _code_name(code):
+    """Useful defaults without copying string literals/credentials into names."""
+    try:
+        statement = ast.parse(code).body[0]
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            function = statement.value.func
+            return "run-" + (function.id if isinstance(function, ast.Name) else function.attr if isinstance(function, ast.Attribute) else "code")
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
+            return "assign-" + (target.id if isinstance(target, ast.Name) else "value")
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            return "import-" + (statement.module if isinstance(statement, ast.ImportFrom) and statement.module else statement.names[0].name)
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return "define-" + statement.name
+        return "run-" + type(statement).__name__.lower()
+    except (SyntaxError, IndexError):
+        return "run-code"
 
 
 class KaggleAgent:
@@ -109,9 +152,11 @@ class KaggleAgent:
     enables persistence, allocates GPU, retries code, or stops compute on exit.
     """
 
-    def __init__(self, client=None, *, max_jobs=64):
-        if max_jobs < 1:
+    def __init__(self, client=None, *, account=None, max_jobs=64):
+        if isinstance(max_jobs, bool) or not isinstance(max_jobs, int) or max_jobs < 1:
             raise ValueError("max_jobs must be positive")
+        from kaggle_extend_api import accounts
+        self.account = accounts.account_name(account or accounts.selected())
         self._client_value = client
         self._lock = threading.RLock()
         self._sessions = {}
@@ -124,24 +169,28 @@ class KaggleAgent:
     def client(self):
         with self._lock:
             if self._client_value is None:
-                self._client_value = KaggleSessionClient()
+                self._client_value = KaggleSessionClient(account=self.account)
             return self._client_value
 
     def _summary(self, entry):
-        result = {"session": entry.handle, "slug": entry.slug, "state": entry.state}
+        result = {"session": entry.handle, "name": entry.name, "account": self.account, "slug": entry.slug, "state": entry.state}
         if entry.value:
             result["session_id"] = entry.value.session_id
         if entry.busy:
             result["job"] = entry.busy
         return result
 
-    def status(self, *, discover=False):
+    def status(self, *, discover=False, session=None, job=None):
         """Local status; optionally discover account sessions without URLs."""
         with self._lock:
+            target = self._entry(session, job=job) if session or job else None
+            selected_job = self._find_job(job) if job else None
             result = {"active_session": self._active,
-                    "sessions": [self._summary(s) for s in self._sessions.values()],
+                    "account": self.account,
+                    "sessions": [self._summary(s) for s in self._sessions.values() if target is None or s is target],
+                    "jobs": [self._job_summary(j) for j in self._jobs.values() if (target is None or j.session == target.handle) and (selected_job is None or j is selected_job)],
                     "usage": "open(slug) then run(code); omit session for active. Poll job(id) for running tasks. Files use paths relative to /kaggle/working. Stop explicitly when finished.",
-                    "restart": "State/jobs are in memory. After server restart use open(session_id=...) to reconnect without allocating compute."}
+                    "restart": "Jobs/logs are in memory. Session IDs are cached per account; reconnect by slug or session_id after restart."}
         if discover:
             result["remote_sessions"] = [{key: row[key] for key in ("kernelId", "kernelRunId", "type", "sourceType", "accelerator", "isInternetEnabled", "title") if key in row}
                                          for row in self.client.active_sessions()]
@@ -166,22 +215,25 @@ class KaggleAgent:
         return {"items": [{k: item[k] for k in ("ref", "title", "language", "kernelType", "isPrivate") if k in item}
                           for item in items], "page": page, "has_more": bool(response.get("nextPageToken")) or len(items) == limit}
 
-    def settings(self, *, slug=None, persistence=None, quota=False):
-        """Native persistence and optional accelerator quota, without a browser."""
-        if not slug:
-            with self._lock:
-                slug = self._entry().slug
-            if not slug:
-                raise ValueError("Supply slug when the session was reconnected by numeric id only")
-        result = (self.client.set_persistence(slug, persistence) if persistence is not None
-                  else self.client.get_persistence(slug))
-        if quota:
-            result = {**result, "quota": self.client.quota()}
-        return result
+    def quota(self):
+        return self.client.quota()
 
-    def _entry(self, session=None, *, ready=False, idle=False):
+    def _entry(self, session=None, *, job=None, ready=False, idle=False):
+        if ready:
+            from kaggle_extend_api.accounts import ensure_enabled
+            ensure_enabled(self.account)
+        if job is not None:
+            task = self._find_job(job)
+            if session is not None and self._entry(session).handle != task.session:
+                raise ValueError("session and job refer to different sessions")
+            session = task.session
         handle = session or self._active
         entry = self._sessions.get(handle)
+        if entry is None and session:
+            matches = [s for s in self._sessions.values() if session in (s.name, s.slug, str(s.value.session_id) if s.value else None)]
+            if len(matches) > 1:
+                raise ValueError("Session name is ambiguous; use the full handle returned by status")
+            entry = matches[0] if matches else None
         if entry is None:
             raise AgentError("session_not_found", "No matching managed session.", "Call open(slug) first, or pass a session handle returned by open/status.")
         if idle and entry.busy:
@@ -190,7 +242,7 @@ class KaggleAgent:
             raise AgentError("session_not_ready", f"Session state is {entry.state}.", "Poll its opening job, or reconnect using the numeric session_id. No new compute was allocated.")
         return entry
 
-    def _submit(self, entry, kind, function, wait):
+    def _submit(self, entry, kind, function, wait, name=None):
         _number(wait, 0, 20, "wait")
         with self._lock:
             self._entry(entry.handle, idle=True)
@@ -200,13 +252,18 @@ class KaggleAgent:
                     raise AgentError("job_limit", "All retained jobs are still running.", "Wait for a job to finish.")
                 del self._jobs[completed]
             self._counter += 1
-            job = _Job(f"j{self._counter}", entry.handle, kind)
+            label = _label(name or kind)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+            job = _Job(f"{entry.handle}/{label}-{stamp}-{uuid.uuid4().hex[:6]}", entry.handle, kind,
+                       name=name or kind, created_at=_now())
             self._jobs[job.id] = job
             entry.busy = job.id
 
             def work():
+                job.started_at = _now()
+                self._event(job, {"type": "started"})
                 try:
-                    job.result = function()
+                    job.result = function(job)
                 except Exception as exc:
                     job.error = error_detail(exc)
                     if kind == "open" and entry.state != "stopped":
@@ -216,11 +273,13 @@ class KaggleAgent:
                 finally:
                     with self._lock:
                         entry.busy = None
+                        job.finished_at = _now()
                         job.done.set()
+                        self._event(job, {"type": "finished", "status": "error" if job.error else "done"})
             threading.Thread(target=work, name=f"kaggle-{job.id}", daemon=True).start()
         return job.id
 
-    def open(self, slug=None, *, session_id=None, accelerator="cpu", internet=False, persistence=None, mode="auto", wait=2):
+    def open(self, slug=None, *, session_id=None, name=None, accelerator="cpu", internet=False, mode="auto", wait=2):
         _number(wait, 0, 20, "wait")
         if mode not in ("auto", "connect", "create"):
             raise ValueError("mode must be auto/connect/create")
@@ -229,15 +288,12 @@ class KaggleAgent:
             _number(session_id, 1, 10**15, "session_id")
             if not isinstance(session_id, int):
                 raise ValueError("session_id must be an integer")
-            if persistence is not None or accelerator != "cpu" or internet:
-                raise ValueError("Reconnecting cannot change accelerator/internet/persistence")
+            if accelerator != "cpu" or internet:
+                raise ValueError("Reconnecting cannot change accelerator/internet")
         elif not slug:
             raise ValueError("Provide slug or session_id")
         normalized = self.client._normalize_slug(slug) if slug else ""
-        if persistence is not None:
-            from kaggle_extend_api.persistence import normalize_persistence
-            persistence = normalize_persistence(persistence)
-        options = {"accelerator": normalize_accelerator(accelerator), "enable_internet": internet, "persistence": persistence}
+        options = {"accelerator": normalize_accelerator(accelerator), "enable_internet": internet}
         with self._lock:
             for entry in reversed(tuple(self._sessions.values())):
                 same = (session_id is not None and entry.value and entry.value.session_id == session_id) or (normalized and entry.slug == normalized)
@@ -254,19 +310,17 @@ class KaggleAgent:
                         return {**self._summary(entry), "reused": True}
                     # Reattach explicitly after a readiness timeout. The old
                     # slot stays available for stop; no create is issued.
-            handle = f"s{len(self._sessions) + 1}"
-            entry = _Session(handle, normalized, options)
+            title = name or normalized.rsplit("/", 1)[-1] or f"session-{session_id}"
+            handle = f"{self.account}/{_label(title)}-{uuid.uuid4().hex[:6]}"
+            entry = _Session(handle, normalized, options, name=title)
             self._sessions[handle] = entry
             self._active = handle
 
-            def create():
+            def create(task):
                 if session_id is None:
                     found = self.client.find_session(normalized) if mode != "create" else None
                     if found:
                         entry.value = found
-                        if persistence is not None:
-                            raise AgentError("existing_session", "Notebook already has a live session; its persistence was not changed.",
-                                             "Reconnect without persistence, or stop explicitly before changing settings.")
                         entry.options = options
                     else:
                         if mode == "connect":
@@ -274,7 +328,7 @@ class KaggleAgent:
                         entry.create_attempted = True
                         try:
                             entry.value = self.client.create_session(normalized, accelerator=accelerator, enable_internet=internet,
-                                                                      persistence=persistence, wait=False)
+                                                                      wait=False)
                         except SessionError as exc:
                             response = getattr(exc.__cause__, "response", None)
                             if response is not None and response.status_code == 409:
@@ -294,57 +348,128 @@ class KaggleAgent:
                 return {"session": entry.handle, "slug": entry.slug, "state": entry.state,
                         "session_id": entry.value.session_id,
                         "connection": "existing" if session_id is not None or (mode != "create" and found) else "created"}
-            job_id = self._submit(entry, "open", create, wait)
+            job_id = self._submit(entry, "open", create, wait, name="open-" + _label(title))
         return self.job(job_id, wait=wait)
 
-    def run(self, code, *, session=None, timeout=300, wait=2):
+    def run(self, code, *, session=None, job=None, name=None, timeout=300, wait=2):
         if not isinstance(code, str) or not code.strip():
             raise ValueError("code must be nonempty")
         _number(timeout, 1, 86400, "timeout")
         with self._lock:
-            entry = self._entry(session, ready=True, idle=True)
-            def execute():
-                reply = entry.tools.execute(code, timeout=timeout)
+            entry = self._entry(session, job=job, ready=True, idle=True)
+            def execute(task):
+                def on_event(event):
+                    self._event(task, event)
+                reply = entry.tools.execute(code, timeout=timeout, on_event=on_event)
                 if (reply.get("error") or {}).get("ename") == "KernelTimeout" and entry.state != "stopped":
                     entry.state = "uncertain"
                 text = execution_text(reply)
+                if not task.streamed:
+                    self._event(task, {"type": "output", "text": text})
+                elif reply.get("error") and not any(event["type"] == "error" for event in task.events):
+                    self._event(task, {"type": "error", "text": execution_text({"error": reply["error"]})})
                 result = {"execution_status": reply.get("status", "error"),
                         "execution_count": reply.get("execution_count"),
                         "text": text[:1000000], "retention_truncated": len(text) > 1000000}
                 if entry.state == "uncertain":
                     result["next_action"] = "Execution may still be running. Do not repeat code. Stop the session or reconnect by session_id before further operations."
                 return result
-            job_id = self._submit(entry, "run", execute, wait)
+            job_id = self._submit(entry, "run", execute, wait, name=name or _code_name(code))
         return self.job(job_id, wait=wait)
 
-    def job(self, id, *, wait=2, offset=0, max_chars=6000):
+    def _job_summary(self, task):
+        return {"job": task.id, "name": task.name, "account": self.account, "session": task.session,
+                "kind": task.kind, "status": "running" if not task.done.is_set() else "error" if task.error else "done",
+                "created_at": task.created_at, "started_at": task.started_at, "finished_at": task.finished_at}
+
+    def _find_job(self, selector):
+        task = self._jobs.get(selector)
+        if task is None:
+            matches = [task for task in self._jobs.values() if task.name == selector]
+            if len(matches) > 1:
+                raise ValueError("Job name is ambiguous; use the full job id from list/trace")
+            task = matches[0] if matches else None
+        if task is None:
+            raise AgentError("job_not_found", "Job is unknown or its completed result was evicted.", "Use kaggle_job(action='list'); do not rerun code to recover output.")
+        return task
+
+    def _event(self, task, event):
+        with task.changed:
+            text = event.get("text", "")
+            start = task.base_offset + len(task.text)
+            if text:
+                task.streamed = True
+                task.text += re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+                if len(task.text) > 1000000:
+                    removed = len(task.text) - 1000000
+                    task.text = task.text[removed:]
+                    task.base_offset += removed
+            if event.get("type") == "submitted":
+                task.execution.update({k: event[k] for k in ("kernel_id", "message_id") if k in event})
+            metadata = {key: value for key, value in event.items() if key != "text"}
+            if text:
+                metadata.update(offset=start, cursor=task.base_offset + len(task.text))
+            task.events.append({"time": _now(), **metadata})
+            task.events = task.events[-256:]
+            task.changed.notify_all()
+
+    def job(self, id=None, *, action="logs", session=None, wait=2, offset=0, max_chars=6000, limit=50):
         _number(wait, 0, 20, "wait")
-        page_text("", offset, max_chars)  # Validate even when job is running.
+        page_text("", offset, max_chars)
+        if action not in ("list", "logs", "trace", "interrupt"):
+            raise ValueError("action must be list/logs/trace/interrupt")
         with self._lock:
-            job = self._jobs.get(id)
-            if job is None:
-                raise AgentError("job_not_found", "Job is unknown or its completed result was evicted.", "Use status. Do not rerun code just to recover output; results are in memory and bounded by max_jobs.")
-        job.done.wait(wait)
-        with self._lock:
-            result = {"job": job.id, "session": job.session, "kind": job.kind,
-                      "status": "running" if not job.done.is_set() else "error" if job.error else "done"}
-            entry = self._sessions[job.session]
+            if action == "list":
+                _number(limit, 1, 200, "limit")
+                if not isinstance(limit, int):
+                    raise ValueError("limit must be an integer")
+                tasks = [t for t in self._jobs.values() if not session or t.session == self._entry(session).handle]
+                result = {"jobs": [self._job_summary(t) for t in tasks[offset:offset+limit]], "total": len(tasks)}
+                if offset + limit < len(tasks):
+                    result["next_offset"] = offset + limit
+                return result
+            task = self._find_job(id)
+            entry = self._entry(session, job=id)
+        if action == "interrupt":
+            with task.changed:
+                kernel = task.execution.get("kernel_id")
+                if task.done.is_set():
+                    return {**self._job_summary(task), "interrupt_requested": False}
+                if not kernel:
+                    raise ValueError("Job has not submitted code to a kernel yet; poll trace first")
+                entry.tools.interrupt_kernel(kernel)
+                self._event(task, {"type": "interrupt_requested"})
+                return {**self._job_summary(task), "interrupt_requested": True}
+        deadline = time.monotonic() + wait
+        with task.changed:
+            while not task.done.is_set() and task.base_offset + len(task.text) <= offset and time.monotonic() < deadline:
+                task.changed.wait(max(0, deadline - time.monotonic()))
+            result = self._job_summary(task)
             if entry.value:
                 result["session_id"] = entry.value.session_id
-            if not job.done.is_set():
-                result["next_action"] = f"Poll kaggle_job(id='{job.id}', wait=20); do not submit the operation again."
-            elif job.error:
-                result["error"] = job.error
-            elif job.kind == "run":
-                result.update({k: v for k, v in job.result.items() if k != "text"})
-                result.update(page_text(job.result["text"], offset, max_chars))
-            else:
-                result["result"] = job.result
+            start = max(offset, task.base_offset)
+            end = min(start + max_chars, task.base_offset + len(task.text))
+            result.update(text=task.text[start-task.base_offset:end-task.base_offset],
+                          offset=start, cursor=end, total_chars=task.base_offset + len(task.text))
+            if offset < task.base_offset:
+                result["dropped_chars"] = task.base_offset - offset
+            if end < task.base_offset + len(task.text):
+                result["next_offset"] = end
+            if not task.done.is_set():
+                result["next_action"] = f"Read kaggle_job(id='{task.id}', offset={end}, wait=20); do not resubmit code."
+            if task.error:
+                result["error"] = task.error
+            elif task.done.is_set() and task.kind == "run":
+                result.update({k: v for k, v in task.result.items() if k != "text"})
+            elif task.done.is_set():
+                result["result"] = task.result
+            if action == "trace":
+                result.update(execution=dict(task.execution), events=list(task.events))
             return result
 
-    def stop(self, *, session=None):
+    def stop(self, *, session=None, job=None):
         with self._lock:
-            entry = self._entry(session)
+            entry = self._entry(session, job=job)
             if entry.state == "stopped":
                 return {**self._summary(entry), "already_stopped": True}
             if entry.value is None:
@@ -355,7 +480,7 @@ class KaggleAgent:
                     other.state = "stopped"
             return self._summary(entry)
 
-    def files(self, action="list", path="/", *, local=None, text=None, session=None, offset=0, limit=None):
+    def files(self, action="list", path="/", *, local=None, text=None, session=None, job=None, offset=0, limit=None):
         """Contents API paths relative to /kaggle/working, never Python execution."""
         if action not in ("list", "read", "write", "upload", "download", "delete"):
             raise ValueError("action must be list/read/write/upload/download/delete")
@@ -369,7 +494,7 @@ class KaggleAgent:
         if action == "write" and text is None:
             raise ValueError("text is required for write")
         with self._lock:
-            entry = self._entry(session, ready=True, idle=True)
+            entry = self._entry(session, job=job, ready=True, idle=action not in ("list", "read", "download"))
             tools = entry.tools
             if action == "list":
                 model = tools.list_files(path)
@@ -393,7 +518,7 @@ class KaggleAgent:
                 tools.delete_file(path)
             return {"action": action, "path": path}
 
-    def notebook(self, action, path, *, index=None, source=None, cell_type="code", session=None, offset=0, limit=None):
+    def notebook(self, action, path, *, index=None, source=None, cell_type="code", session=None, job=None, offset=0, limit=None):
         if action not in ("list", "read", "append", "replace", "delete"):
             raise ValueError("action must be list/read/append/replace/delete")
         limit = (6000 if action == "read" else 50) if limit is None else limit
@@ -407,7 +532,7 @@ class KaggleAgent:
         if action == "list" and limit > 200:
             raise ValueError("list limit must be at most 200 cells")
         with self._lock:
-            tools = self._entry(session, ready=True, idle=True).tools
+            tools = self._entry(session, job=job, ready=True, idle=action not in ("list", "read")).tools
             if action == "list":
                 cells = tools.list_cells(path)
                 result = {"cells": [{**cell, "first_line": cell["first_line"][:160]} for cell in cells[offset:offset + limit]], "total": len(cells)}

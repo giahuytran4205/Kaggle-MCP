@@ -52,20 +52,20 @@ class Wire:
                 return result["result"]
         raise TimeoutError("MCP tool response deadline exceeded")
 
-    def call(self, name, **args):
-        print("CALL", name, flush=True)
-        response = self.request("tools/call", {"name": name, "arguments": args})
+    def call(self, tool_name, **args):
+        print("CALL", tool_name, flush=True)
+        response = self.request("tools/call", {"name": tool_name, "arguments": args})
         if response.get("isError"):
-            raise RuntimeError(name + ": " + response["content"][0]["text"])
+            raise RuntimeError(tool_name + ": " + response["content"][0]["text"])
         return json.loads(response["content"][0]["text"])
 
     def finish(self, result):
         deadline = time.monotonic() + 300
         while result.get("status") == "running" and time.monotonic() < deadline:
-            result = self.call("kaggle_job", id=result["job"], wait=20)
+            result = self.call("kaggle_job", id=result["job"], offset=result.get("cursor", 0), wait=20)
         if result.get("status") != "done":
             raise RuntimeError("Job failed or exceeded smoke deadline: " + json.dumps(result))
-        return result
+        return self.call("kaggle_job", id=result["job"], wait=0)
 
     def close(self):
         self.process.stdin.close()
@@ -107,18 +107,22 @@ def main():
         print("Created CPU session:", session_id, flush=True)
         assert wire.call("kaggle_open", slug=args.slug)["reused"]
         # Fresh client must independently discover its id/URL without create.
-        fresh = KaggleSessionClient(auto_web_auth=False)
+        fresh = KaggleSessionClient()
         discovered = fresh.find_session(args.slug, timeout=30)
         assert discovered and discovered.session_id == session_id
         assert discovered.tools.server_info()
         print("PASS cross-client session/URL discovery", flush=True)
-        try:
-            settings = wire.call("kaggle_settings", quota=True)
-            assert settings["persistence"] in ("none", "files", "variables", "variables_and_files")
-        except RuntimeError as exc:
-            if "authentication_required" not in str(exc):
-                raise
-            print("PASS settings reports web authentication requirement (private notebook)", flush=True)
+        assert wire.call("kaggle_accounts")["accounts"]
+        assert "gpu" in wire.call("kaggle_quota", session=ready["session"])
+        live = wire.call("kaggle_run", session=ready["session"], name="live-progress",
+            code="import time as _kea_time\nprint('STEP_1', flush=True)\n_kea_time.sleep(8)\nprint('STEP_2', flush=True)\ndel _kea_time", wait=0)
+        during = wire.call("kaggle_job", id=live["job"], action="trace", offset=0, wait=20)
+        assert during["status"] == "running" and "STEP_1" in during["text"]
+        assert during["execution"]["kernel_id"] and during["execution"]["message_id"]
+        assert wire.call("kaggle_job", action="list", session=ready["session"])["jobs"]
+        finished = wire.finish(during)
+        assert "STEP_1" in finished["text"] and "STEP_2" in finished["text"]
+        print("PASS live logs/trace while job runs (no file sync)", flush=True)
         code = (
             "from pathlib import Path as _kea_path\nimport json as _kea_json\n"
             f"_kea_path({prefix!r}).mkdir()\n"
@@ -148,7 +152,7 @@ def main():
         assert long["text"] + rest["text"] == "x" * 7000 + "\n"
         error = wire.finish(wire.call("kaggle_run", code="raise ValueError('KEA_EXPECTED')"))
         assert error["execution_status"] == "error" and "KEA_EXPECTED" in error["text"]
-        print("PASS all 9 agent tools, files/notebook CRUD, paged output, code error", flush=True)
+        print("PASS all 10 agent tools, files/notebook CRUD, paged output, code error", flush=True)
     finally:
         if session_id:
             try:

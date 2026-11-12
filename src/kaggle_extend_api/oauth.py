@@ -9,30 +9,28 @@ import hashlib
 import hmac
 import json
 import math
-import os
 import secrets
-import tempfile
 import threading
 import time
 import webbrowser
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import requests
 from kagglesdk.kaggle_client import KaggleClient
 from kagglesdk.kaggle_oauth import KaggleOAuth
 
-from kaggle_extend_api import auth
-from kaggle_extend_api.errors import AuthenticationError
+from kaggle_extend_api import auth, accounts
+from kaggle_extend_api.storage import atomic_json, file_lock
+from kaggle_extend_api.errors import AuthenticationError, LoginRequired
 
 SCOPES = ["resources.admin:*"]  # Same default scope as kaggle auth login.
 
 
 def _open_authorization(url):
     # Prefer the user's normal Chrome profile, without a managed/test profile.
-    from kaggle_extend_api.web_login import open_existing_browser
+    from kaggle_extend_api.browser import open_existing_browser
     try:
         open_existing_browser("chrome", url)
         return True
@@ -40,29 +38,26 @@ def _open_authorization(url):
         return webbrowser.open(url)
 
 
-def _save_credentials(data):
-    path = Path(os.path.expanduser(auth.DEFAULT_CREDENTIALS_FILE))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix="kea_oauth_", suffix=".tmp", delete=False) as file:
-            staged = Path(file.name)
-            json.dump(data, file, indent=2)
-        os.replace(staged, path)
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
-    finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
+def _save_credentials(data, account=None):
+    account = accounts.account_name(account or "default")
+    path = accounts.credential_path(account)
+    with file_lock(path):
+        if path.is_file():
+            previous = json.loads(path.read_text(encoding="utf-8"))
+            if previous.get("username") != data.get("username"):
+                raise AuthenticationError("Account alias belongs to a different Kaggle user; use a new alias")
+        saved = accounts._metadata().get("profiles", {}).get(account, {}).get("username")
+        if saved and saved != data.get("username"):
+            raise AuthenticationError("Account alias is bound to another Kaggle identity; choose a new account name")
+        atomic_json(path, data)
+        accounts.register(account, data["username"], activate=False)
 
 
 class OAuthLogin:
     """One login at a time; callback server binds loopback only."""
 
-    def __init__(self):
+    def __init__(self, account=None):
+        self.account = accounts.account_name(account or "default")
         self._lock = threading.RLock()
         self._done = threading.Event()
         self._state = "not_started"
@@ -74,7 +69,7 @@ class OAuthLogin:
 
     def status(self):
         with self._lock:
-            result = {"status": self._state}
+            result = {"status": self._state, "account": self.account}
             if self._state == "pending":
                 result.update({"authorization_url": self._url, "browser_opened": self._opened,
                                "next_action": "Complete Kaggle sign-in/consent in the browser, then poll kaggle_status. Do not copy any API key or token."})
@@ -130,6 +125,9 @@ class OAuthLogin:
                         self.respond(400, "Authentication failed. Return to Codex and try again.")
                         return
                     with login._lock:
+                        if login._done.is_set():
+                            self.respond(400, "Login was cancelled. Return to Codex.")
+                            return
                         login._username = username
                         login._state = "authenticated"
                         login._done.set()
@@ -209,10 +207,16 @@ class OAuthLogin:
         if identity.get("active") is not True or not isinstance(username, str) or not username:
             raise AuthenticationError("OAuth login could not be verified")
         scope = data.get("scope")
-        _save_credentials({"refresh_token": refresh, "access_token": access,
+        with self._lock:
+            if self._done.is_set():
+                raise AuthenticationError("Login cancelled")
+            _save_credentials({"refresh_token": refresh, "access_token": access,
                            "access_token_expiration": (datetime.now(timezone.utc) + timedelta(seconds=expires)).isoformat(),
-                           "username": username, "scopes": scope.split() if isinstance(scope, str) else SCOPES})
+                           "username": username, "scopes": scope.split() if isinstance(scope, str) else SCOPES}, self.account)
         return username
+
+    def cancel(self):
+        self.fail("login_cancelled", "Login was cancelled; no further credentials will be saved.")
 
     def fail(self, code, message):
         with self._lock:
@@ -227,15 +231,15 @@ class OAuthLogin:
         return self.status()
 
 
-def login(*, force=False, no_launch_browser=False, timeout=300):
+def login(*, account=None, force=False, no_launch_browser=False, timeout=300):
     """Reuse CLI-compatible credentials, otherwise sign in once."""
     if not force:
         try:
-            context, _ = auth.resolve_auth()
-            return {"status": "authenticated", "mode": context.mode, "username": context.username, "reused": True}
-        except AuthenticationError:
+            context, _ = auth.resolve_auth(**({"account": account} if account else {}))
+            return {"status": "authenticated", "account": account or accounts.selected(), "mode": context.mode, "username": context.username, "reused": True}
+        except LoginRequired:
             pass
-    flow = OAuthLogin()
+    flow = OAuthLogin(account=account or accounts.selected())
     result = flow.start(timeout=timeout, launch_browser=not no_launch_browser)
     if result.get("authorization_url"):
         import sys

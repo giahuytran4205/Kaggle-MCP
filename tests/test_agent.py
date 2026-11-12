@@ -14,8 +14,7 @@ from kaggle_extend_api.agent import AgentError, error_detail
 from kaggle_extend_api.errors import AuthenticationError, SessionError, ToolError
 from kaggle_extend_api.tools import JupyterTools
 from test_mcp import StdioClient
-from test_persistence import fake_client
-from test_persistence import response
+from helpers import fake_client, response
 
 
 class FakeClient:
@@ -53,6 +52,16 @@ class FakeClient:
         return {"session_id": id}
 
 
+
+def complete(agent, result):
+    text = result.get("text", "")
+    while result.get("status") == "running":
+        result = agent.job(result["job"], wait=1, offset=result.get("cursor", 0))
+        text += result.get("text", "")
+    result["text"] = text
+    return result
+
+
 def opened(client=None, **kwargs):
     client = client or FakeClient()
     agent = KaggleAgent(client, **kwargs)
@@ -64,7 +73,7 @@ def opened(client=None, **kwargs):
 def test_simple_workflow_remembers_session_reuses_and_hides_urls():
     agent, client = opened()
     assert agent.open("demo")["reused"]
-    result = agent.run("print('hello')", wait=1)
+    result = complete(agent, agent.run("print('hello')", wait=1))
     assert result["text"] == "hello\n"
     assert result["execution_status"] == "ok"
     assert client.created == 1
@@ -84,7 +93,7 @@ def test_open_discovers_remote_session_without_creating():
     assert result["session_id"] == 400
     assert result["result"]["connection"] == "existing"
     assert client.created == 0
-    assert agent.run("1+1", wait=1)["execution_status"] == "ok"
+    assert complete(agent, agent.run("1+1", wait=1))["execution_status"] == "ok"
 
 
 def test_resume_after_restart_never_creates():
@@ -178,7 +187,7 @@ def test_long_output_is_paginated_without_duplicate_text_or_base64():
 def test_execution_timeout_blocks_followup_and_does_not_retry():
     agent, client = opened()
     client.tools.execute.return_value = {"status": "error", "error": {"ename": "KernelTimeout", "evalue": "deadline"}}
-    result = agent.run("expensive()", wait=1)
+    result = complete(agent, agent.run("expensive()", wait=1))
     assert result["execution_status"] == "error" and "Do not repeat" in result["next_action"]
     with pytest.raises(AgentError, match="uncertain"):
         agent.run("expensive()", wait=0)
@@ -188,9 +197,9 @@ def test_execution_timeout_blocks_followup_and_does_not_retry():
 
 def test_jobs_bound_retention_and_recovery_error():
     agent, _ = opened(max_jobs=2)
-    first = agent.run("1", wait=1)
-    agent.run("2", wait=1)
-    agent.run("3", wait=1)
+    first = complete(agent, agent.run("1", wait=1))
+    complete(agent, agent.run("2", wait=1))
+    complete(agent, agent.run("3", wait=1))
     with pytest.raises(AgentError, match="evicted"):
         agent.job(first["job"], wait=0)
 
@@ -213,7 +222,7 @@ def test_files_notebook_reads_are_paged_writes_do_not_echo_input():
         agent.notebook("delete", "n.ipynb", index=-1)
 
 
-@pytest.mark.parametrize("kwargs", [{"wait": 25}, {"wait": float("nan")}, {"accelerator": "bad"}, {"persistence": "bad"}])
+@pytest.mark.parametrize("kwargs", [{"wait": 25}, {"wait": float("nan")}, {"accelerator": "bad"}, {"mode": "bad"}])
 def test_invalid_open_options_never_allocate(kwargs):
     client = FakeClient()
     with pytest.raises(ValueError):
@@ -244,7 +253,7 @@ def test_latest_interactive_discovery_and_closed_operation():
     assert client.find_session("owner/demo").session_id == 456
     assert operation.call_args.args[0].name.endswith("/456")
     operation.return_value = SimpleNamespace(to_dict=lambda: {"done": True, "error": {"code": 1, "message": "The session has been closed/closing."}})
-    with pytest.raises(SessionError, match="closed.*unauthenticated"):
+    with pytest.raises(SessionError, match="closed.*unavailable"):
         client.find_session("owner/demo")
     operation.side_effect = RuntimeError("404")
     with pytest.raises(SessionError, match="Cannot resolve"):
@@ -256,7 +265,7 @@ def test_account_discovery_rejects_anonymous_empty_success():
     anonymous = response({"quotaLimits": {"cpuInteractive": 5}})
     identity = response({})
     http = SimpleNamespace(cookies=[], post=Mock(side_effect=[anonymous, identity]))
-    with pytest.raises(AuthenticationError, match="anonymous empty"):
+    with pytest.raises(AuthenticationError, match="[Aa]nonymous empty"):
         client._post_web_rpc(http, "ListKernelSessions", {})
     assert identity.close.called and anonymous.close.called
     http.post = Mock(side_effect=[response({}), response({"id": 123})])
@@ -288,7 +297,7 @@ def test_default_stdio_has_small_tools_and_actionable_validation():
         assert "kaggle_open" in initialized["instructions"]
         client.notify("notifications/initialized")
         tools = client.request("tools/list", {})["tools"]
-        assert len(tools) == 9
+        assert len(tools) == 10
         assert all("url" not in t["inputSchema"].get("properties", {}) for t in tools)
         listed = client.request("tools/call", {"name": "kaggle_status", "arguments": {}})
         assert not listed.get("isError")
@@ -298,7 +307,7 @@ def test_default_stdio_has_small_tools_and_actionable_validation():
         assert not listed.get("structuredContent")
         invalid = client.request("tools/call", {"name": "kaggle_files", "arguments": {"action": "invalid"}})
         assert invalid["isError"]
-        assert len(client.request("tools/list", {})["tools"]) == 9
+        assert len(client.request("tools/list", {})["tools"]) == 10
     finally:
         client.close()
 
@@ -310,7 +319,7 @@ sys.path.insert(0, sys.argv[1])
 from test_agent import FakeClient
 from kaggle_extend_api import mcp_server as agent_mcp
 from kaggle_extend_api import KaggleAgent
-agent_mcp.agent = KaggleAgent(FakeClient())
+agent_mcp.runtime.agents["default"] = KaggleAgent(FakeClient())
 agent_mcp.serve()
 """
     client = StdioClient([sys.executable, "-c", bootstrap, str(Path(__file__).parent)])
@@ -334,22 +343,11 @@ agent_mcp.serve()
         client.close()
 
 
-def test_settings_resolves_active_notebook_and_preserves_existing_mode():
-    agent, client = opened()
-    client.get_persistence = Mock(return_value={"persistence": "files"})
-    client.set_persistence = Mock(return_value={"persistence": "variables_and_files", "changed": True})
-    client.quota = Mock(return_value={"gpu": {"time_used": "0"}})
-    assert agent.settings()["persistence"] == "files"
-    client.get_persistence.assert_called_once_with("owner/demo")
-    assert agent.settings(persistence="variables_and_files", quota=True)["quota"]["gpu"]["time_used"] == "0"
-    client.set_persistence.assert_called_once_with("owner/demo", "variables_and_files")
-
-
 def test_persisted_id_reconnects_without_web_discovery_or_urls(tmp_path):
     from kaggle_extend_api import session_cache
-    assert session_cache.remember("owner/demo", 456)
-    assert session_cache.lookup("owner/demo") == 456
-    assert json.loads(session_cache.cache_path().read_text()) == {"owner/demo": 456}
+    assert session_cache.remember("owner/demo", 456, account="owner")
+    assert session_cache.lookup("owner/demo", account="owner") == 456
+    assert json.loads(session_cache.cache_path().read_text()) == {"owner:owner/demo": 456}
     client = fake_client()
     client._refresh_auth = Mock()
     client._operations = SimpleNamespace(get_operation=Mock(return_value=SimpleNamespace(to_dict=lambda: {"done": False})))

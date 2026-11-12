@@ -108,6 +108,7 @@ class JupyterTools:
         timeout: float = 300.0,
         kernel_id: Optional[str] = None,
         store_history: bool = True,
+        on_event=None,
     ) -> Dict[str, Any]:
         """Execute code and return a normalized reply.
 
@@ -162,6 +163,8 @@ class JupyterTools:
 
         try:
             ws.send(json.dumps(request))
+            if on_event:
+                on_event({"type": "submitted", "kernel_id": kernel_id, "message_id": msg_id})
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 try:
@@ -179,6 +182,8 @@ class JupyterTools:
 
                 if msg.get("channel") == "shell" and parent == msg_id \
                         and msg_type == "execute_reply":
+                    if on_event:
+                        on_event({"type": "execute_reply", "status": content.get("status")})
                     reply = content
                     if content.get("status") == "error":
                         error = {
@@ -192,6 +197,24 @@ class JupyterTools:
 
                 if msg.get("channel") != "iopub" or parent != msg_id:
                     continue
+
+                if on_event:
+                    if msg_type == "stream":
+                        on_event({"type": "stream", "stream": content.get("name", "stdout"), "text": content.get("text", "")})
+                    elif msg_type in ("execute_result", "display_data"):
+                        data = content.get("data") or {}
+                        text = data.get("text/plain", "")
+                        if isinstance(text, list):
+                            text = "".join(text)
+                        rich = sorted(key for key in data if key != "text/plain")
+                        if rich:
+                            text += "\n[Rich output omitted: " + ", ".join(rich) + "]"
+                        on_event({"type": msg_type, "text": text + "\n"})
+                    elif msg_type == "error":
+                        on_event({"type": "error", "text": "\n".join(content.get("traceback") or []) or
+                                  f"{content.get('ename', 'Error')}: {content.get('evalue', '')}"})
+                    elif msg_type == "status":
+                        on_event({"type": "kernel_status", "state": content.get("execution_state")})
 
                 if msg_type == "stream":
                     text = content.get("text", "")

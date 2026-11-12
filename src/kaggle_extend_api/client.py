@@ -2,8 +2,8 @@
 
 Backed by ``kagglesdk`` (the same SDK the kaggle CLI uses), so wire format,
 hosts, and authentication behave exactly like the CLI.
-Native persistence settings additionally use Kaggle's editor web RPC;
-changing these settings requires web authentication.
+Session discovery may read editor metadata with SDK authorization; it never
+opens a browser or reads cookies. Persistence control is not supported.
 """
 
 import json
@@ -27,8 +27,8 @@ from kagglesdk.common.types.operations_service import GetOperationRequest
 
 from kaggle_extend_api.accelerators import canonical_machine_shape
 from kaggle_extend_api.auth import AuthContext, resolve_auth
-from kaggle_extend_api.errors import SessionError
-from kaggle_extend_api.persistence import PersistenceMixin
+from kaggle_extend_api.errors import SessionError, AuthenticationError
+from kaggle_extend_api.discovery import DiscoveryMixin
 from kaggle_extend_api.session import (
     KernelSession,
     operation_result,
@@ -129,7 +129,7 @@ def _find_request_class(method_name: str) -> Optional[type]:
         f"{camel}Request"
     )
 
-class KaggleSessionClient(PersistenceMixin):
+class KaggleSessionClient(DiscoveryMixin):
     """Client for Kaggle interactive notebook sessions.
 
     Auth resolution mirrors the kaggle CLI: explicit token argument,
@@ -144,35 +144,27 @@ class KaggleSessionClient(PersistenceMixin):
         password: Optional[str] = None,
         verbose: bool = False,
         *,
-        web_cookies_file: Optional[str] = None,
-        web_session: Optional[requests.Session] = None,
-        auto_web_auth: bool = True,
-        web_browser: str = "auto",
+        account: Optional[str] = None,
     ):
+        from kaggle_extend_api import accounts
+        self.account = accounts.account_name(account or accounts.selected())
         self.auth, kwargs = resolve_auth(
-            api_token=api_token, username=username, password=password, verbose=verbose
+            api_token=api_token, username=username, password=password, verbose=verbose, account=self.account
         )
         self._sdk = KaggleClient(**kwargs)
         self._kernels = self._sdk.kernels.kernels_api_client
         self._operations = self._sdk.common.operations_client
-        if web_cookies_file and web_session is not None:
-            raise ValueError("Supply web_cookies_file or web_session, not both")
-        self._web_cookies_file = web_cookies_file
-        self._web_session = web_session
-        self._web_auth_explicit = web_session is not None or bool(web_cookies_file)
-        self._auto_web_auth = auto_web_auth
-        self._web_browser = web_browser
-        self._web_auth_source = "explicit" if self._web_auth_explicit else None
-        self._web_auth_failures = []
 
-    def _refresh_auth(self) -> None:
+    def _refresh_auth(self, force=False) -> None:
         if self.auth.credentials is None:
             return
         try:
-            token = self.auth.get_access_token()
+            token = self.auth.credentials.get_access_token(force=True) if force else self.auth.get_access_token()
         except Exception as exc:
             from kaggle_extend_api.errors import AuthenticationError
-            raise AuthenticationError(f"Cannot refresh Kaggle credentials: {exc}") from exc
+            if isinstance(exc, AuthenticationError):
+                raise
+            raise AuthenticationError("Cannot refresh Kaggle credentials; retry without deleting the saved grant") from None
         http = self._sdk.http_client()
         if token and token != http._api_token:
             self._sdk.api_token = token
@@ -180,6 +172,17 @@ class KaggleSessionClient(PersistenceMixin):
             http._signed_in = None
             if http._session is not None:
                 http._try_fill_auth()
+
+    def _auth_call(self, function, *args):
+        self._refresh_auth()
+        try:
+            return function(*args)
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 401 or self.auth.credentials is None:
+                raise
+            exc.response.close()
+            self._refresh_auth(force=True)
+            return function(*args)  # One retry only after explicit HTTP 401 rejection.
 
     # ------------------------------------------------------------------
     # session lifecycle
@@ -189,8 +192,8 @@ class KaggleSessionClient(PersistenceMixin):
         """Discover account sessions through the editor's read-only list RPC.
 
         This differs from get_kernel_session_status (latest batch run). No
-        notebook, compute, or browser is opened. Web RPC authentication policy
-        is shared with native persistence; OAuth works where Kaggle accepts it.
+        notebook, compute, or browser is opened. Only SDK authorization is used;
+        an unavailable account list never triggers cookie/browser discovery.
         """
         kernel_id = None
         if slug is not None:
@@ -214,14 +217,16 @@ class KaggleSessionClient(PersistenceMixin):
         """
         slug = self._normalize_slug(slug)
         from kaggle_extend_api.session_cache import lookup
-        cached_id = lookup(slug)
+        cached_id = lookup(slug, account=getattr(self.auth, "username", None) or getattr(self, "account", "default"))
         if cached_id:
             request = GetOperationRequest()
             request.name = f"operations/create-kernel-session/{cached_id}"
             try:
                 self._refresh_auth()
-                cached = self._operations.get_operation(request).to_dict()
+                cached = self._auth_call(self._operations.get_operation, request).to_dict()
             except Exception as exc:
+                if isinstance(exc, AuthenticationError):
+                    raise
                 raise SessionError("Cannot inspect cached session; reconnect by session id or check authentication before retrying") from exc
             if not cached.get("error"):
                 return self.connect_session(cached_id, slug=slug, timeout=timeout)
@@ -231,7 +236,6 @@ class KaggleSessionClient(PersistenceMixin):
         kernel_id = metadata.get("id")
         if not isinstance(kernel_id, int) or kernel_id <= 0:
             raise SessionError("Notebook metadata did not return a valid id")
-        from kaggle_extend_api.errors import AuthenticationError
         try:
             active = self.active_sessions()
         except AuthenticationError:
@@ -248,21 +252,23 @@ class KaggleSessionClient(PersistenceMixin):
             notebook = self._web_rpc("GetKernel", {"kernelId": kernel_id})
             run_id = notebook.get("mostRecentRunId")
         if not run_id:
-            raise SessionError("Session discovery is unavailable with current auth; use open(mode='create') explicitly or configure web auth. No compute was allocated")
+            raise SessionError("Session discovery is unavailable with current auth; use open(mode='create') explicitly. No compute was allocated")
         if not str(run_id).isdigit() or int(run_id) <= 0:
             raise SessionError("GetKernel returned an invalid mostRecentRunId")
         request = GetOperationRequest()
         request.name = f"operations/create-kernel-session/{run_id}"
         try:
             self._refresh_auth()
-            operation = self._operations.get_operation(request).to_dict()
+            operation = self._auth_call(self._operations.get_operation, request).to_dict()
         except Exception as exc:
-            raise SessionError("Cannot resolve latest notebook operation; use active_sessions with web auth or connect_session with a known session id") from exc
+            if isinstance(exc, AuthenticationError):
+                raise
+            raise SessionError("Cannot resolve latest notebook operation; use connect_session with a known session id") from exc
         error = operation.get("error") or {}
         if operation.get("done") and error:
             if error.get("code") == 1 and "clos" in error.get("message", "").lower():
                 if active is None:
-                    raise SessionError("Latest known session is closed, but account-wide discovery is unauthenticated; use open(mode='create') explicitly or configure web auth. No compute was allocated")
+                    raise SessionError("Latest known session is closed, but account-wide discovery is unavailable; use open(mode='create') explicitly. No compute was allocated")
                 return None
             raise SessionError("Latest operation failed; inspect it before creating new compute")
         session = KernelSession(int(run_id), request.name, slug)
@@ -290,7 +296,6 @@ class KaggleSessionClient(PersistenceMixin):
         machine_shape: Optional[str] = None,
         docker_image: Optional[str] = None,
         enable_internet: bool = False,
-        persistence: Optional[str] = None,
         wait: bool = True,
         timeout: float = 600.0,
         poll_interval: float = 3.0,
@@ -309,8 +314,6 @@ class KaggleSessionClient(PersistenceMixin):
                 ``accelerator``).
             docker_image: pinned Kaggle docker image (optional).
             enable_internet: allow internet access in the session.
-            persistence: native mode; None preserves the notebook setting.
-                Changing the setting requires web authentication.
             wait: block until the session server is ready.
             timeout / poll_interval: control waiting.
 
@@ -319,8 +322,6 @@ class KaggleSessionClient(PersistenceMixin):
         """
         slug = self._normalize_slug(slug)
         shape = canonical_machine_shape(accelerator=accelerator, machine_shape=machine_shape)
-        if persistence is not None:
-            persistence = self.set_persistence(slug, persistence)["persistence"]
 
         request = ApiCreateKernelSessionRequest()
         request.slug = slug
@@ -339,13 +340,13 @@ class KaggleSessionClient(PersistenceMixin):
             "docker_image": docker_image,
             "enable_internet": bool(enable_internet),
         }
-        if persistence is not None:
-            options["persistence"] = persistence
         try:
             self._refresh_auth()
-            operation = self._kernels.create_kernel_session(request)
+            operation = self._auth_call(self._kernels.create_kernel_session, request)
             op_dict = operation.to_dict()
         except Exception as exc:  # noqa: BLE001 - surface server errors uniformly
+            if isinstance(exc, AuthenticationError):
+                raise
             raise SessionError(f"CreateKernelSession failed for {slug}: {exc}") from exc
 
         session_id, operation_name = parse_operation(op_dict)
@@ -356,7 +357,7 @@ class KaggleSessionClient(PersistenceMixin):
             options=options,
         )
         from kaggle_extend_api.session_cache import remember
-        session.options["session_id_cached"] = remember(slug, session_id)
+        session.options["session_id_cached"] = remember(slug, session_id, account=self.auth.username or self.account)
         if wait:
             session = self.wait_session(session, timeout=timeout, poll_interval=poll_interval)
         return session
@@ -387,8 +388,10 @@ class KaggleSessionClient(PersistenceMixin):
         while True:
             try:
                 self._refresh_auth()
-                operation = self._operations.get_operation(request).to_dict()
+                operation = self._auth_call(self._operations.get_operation, request).to_dict()
             except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, AuthenticationError):
+                    raise
                 # The operation record may not be readable for a few seconds
                 # after creation (transient 404); keep polling until deadline.
                 if "404" in str(exc) and time.monotonic() < deadline:
@@ -422,8 +425,10 @@ class KaggleSessionClient(PersistenceMixin):
         request.kernel_session_id = int(session_id)
         try:
             self._refresh_auth()
-            response = self._kernels.cancel_kernel_session(request)
+            response = self._auth_call(self._kernels.cancel_kernel_session, request)
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, AuthenticationError):
+                raise
             raise SessionError(f"CancelKernelSession({session_id}) failed: {exc}") from exc
         result = {"session_id": int(session_id), "error_message": response.error_message}
         if response.error_message:
@@ -437,8 +442,10 @@ class KaggleSessionClient(PersistenceMixin):
         request.kernel_slug = kernel_slug
         try:
             self._refresh_auth()
-            response = self._kernels.get_kernel_session_status(request)
+            response = self._auth_call(self._kernels.get_kernel_session_status, request)
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, AuthenticationError):
+                raise
             raise SessionError(f"GetKernelSessionStatus failed: {exc}") from exc
         status = response.status
         return {
@@ -450,10 +457,11 @@ class KaggleSessionClient(PersistenceMixin):
         """Weekly GPU/TPU accelerator quota."""
         try:
             self._refresh_auth()
-            response = self._kernels.get_accelerator_quota_statistics(
-                ApiGetAcceleratorQuotaStatisticsRequest()
-            )
+            response = self._auth_call(self._kernels.get_accelerator_quota_statistics,
+                                       ApiGetAcceleratorQuotaStatisticsRequest())
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, AuthenticationError):
+                raise
             raise SessionError(f"GetAcceleratorQuotaStatistics failed: {exc}") from exc
 
         def quota_dict(q) -> Optional[Dict[str, Any]]:
@@ -526,6 +534,8 @@ class KaggleSessionClient(PersistenceMixin):
                 url = f"{http_client._endpoint}{path}"
                 response = session.get(url, headers=headers, params=params or None, stream=True, timeout=(min(10, timeout), timeout))
         except Exception as exc:
+            if isinstance(exc, AuthenticationError):
+                raise
             raise SessionError(f"Logs stream for {target} failed: {exc}") from exc
         if response.status_code >= 400:
             try:
@@ -612,8 +622,10 @@ class KaggleSessionClient(PersistenceMixin):
 
         self._refresh_auth()
         try:
-            result = fn(request) if request is not None else fn()
+            result = self._auth_call(fn, request) if request is not None else self._auth_call(fn)
         except Exception as exc:
+            if isinstance(exc, AuthenticationError):
+                raise
             raise SessionError(f"{service_path}.{method} failed: {exc}") from exc
         if hasattr(result, "to_dict"):
             return result.to_dict()

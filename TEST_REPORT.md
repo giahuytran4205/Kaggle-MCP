@@ -1,4 +1,78 @@
-# API / MCP verification — updated 2026-10-30
+# API / MCP verification — updated 2026-11-12
+
+## Named accounts, live jobs and OAuth renewal — v0.3.0
+
+Removed native persistence controls, their MCP/settings/creation arguments,
+the CLI `session persistence` / `auth web-*` commands, all browser-cookie
+readers and the Playwright/browser-cookie optional dependencies. SDK-only
+read-only session discovery remains, with anonymous empty-response rejection.
+It never launches browser login/cookie extraction to change notebook settings.
+The only browser flow left is explicit/initial-missing-credential OAuth.
+
+The MCP now exposes **10 tools**: accounts, status, notebooks, quota, open, run,
+job, files, notebook and stop. Accounts supports login/status/list/use/logout.
+Named account credentials are separate; default shares the official CLI file.
+Aliases are bound to a verified username and cannot silently change identity.
+Session/job selectors route to their embedded account; contradictory selectors
+are rejected. Active-default switching does not retarget existing handles.
+Local logout cancels pending login and disables future operations for that
+account without stopping compute or revoking other grants. Captured local job
+logs remain readable. Every tool has an explicit account selector, and session
+operations also support session/job selectors where applicable.
+
+Session IDs now include account and notebook/custom name; job IDs include the
+session, task name, UTC timestamp and random suffix. Unique names may be used
+as selectors within an account; ambiguous names require qualified handles.
+Default job names derive from Python syntax rather than argument literals.
+Account-scoped session-id caching is atomic and locked across processes.
+
+Jupyter execution reports matching events to an optional callback while code
+runs. Job logs consume stdout/stderr, plain display text and errors directly
+from IOPub; unrelated request output and rich base64 are excluded. `job logs`
+supports bounded long polling/cursors, `trace` includes timestamps and kernel/
+request ids with event text offsets, `list` filters jobs by account/session,
+and `interrupt` targets the selected execution's kernel. Reads can run alongside
+code; file/notebook mutations require idle. Memory retention is documented:
+64 jobs/account, latest 1M text characters/job and 256 events/job. History is not
+durable across MCP restart and no log file is downloaded/synchronized.
+
+Replaced dependence on SDK refresh persistence with a source-aware credential
+manager. It reloads saved state after obtaining a cross-process lock, refreshes
+five minutes before expiry through the documented OAuth refresh grant,
+preserves refresh-token rotation, and saves atomically to the correct account
+file. One forced refresh/retry is allowed after an explicit SDK HTTP 401;
+timeouts/403s are not mutation retries. Temporary refresh failure retains the
+grant and does not open a new browser. Missing/revoked refresh grants are a
+distinct LoginRequired condition. Default CLI-compatible OAuth remains usable.
+
+Validation on 2026-11-12:
+
+- **141 tests passed** on Python 3.14.3 / MCP 2.3.0 / kagglesdk 0.1.37 and
+  **141 passed** on Python 3.13.11 / MCP 1.26.0 / kagglesdk 0.1.30. Obsolete
+  cookie/persistence tests were removed; account/live-log regressions added.
+- Real local callback/stdio tests exercise named OAuth login, retry after
+  consent, logout, account switching, target isolation, live output before
+  completion, trace, interrupt, pagination/retention, and absence of old tools.
+  Synthetic account files cover expiry, token rotation, concurrent refresh,
+  source-file isolation, revoked grants, network outages and no blind retries.
+- On the user's actual default OAuth login, an explicit refresh grant succeeded,
+  updated stored credentials and authenticated a quota API read. No browser
+  login, API key or replacement authorization grant was required.
+- Live real-stdio smoke exercised all 10 tools on private test notebook
+  `giahuytran1/kea-live-jobs-aef82cfb`, CPU session **368794111**. A fresh client
+  resolved that session/URL, and STEP_1 was readable with status=running and
+  kernel/request trace before STEP_2. Then file/notebook CRUD, paged output and
+  an expected Python error passed. Temporary files were removed, compute was
+  stopped and the scratch notebook deleted. Earlier trial session **368793607**
+  was also stopped and its scratch notebook removed. Initial scratch-ref setup
+  failures were corrected/cleaned before the successful smoke.
+- Reinstalled v0.3.0 into the existing Codex MCP command. A fresh process started
+  outside the repo discovered 10 tools, confirmed persistence tools absent,
+  and successfully called accounts/status, quota, notebooks and job listing.
+  Source/script compilation passed. No real second account was available;
+  multi-account login/logout/refresh correctness is tested with isolated profiles.
+
+Earlier sections below describe historical versions and removed capabilities.
 
 ## Automatic OAuth login — version 0.2.1, 2026-10-30
 
