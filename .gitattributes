@@ -1,0 +1,2 @@
+packaging/install.sh text eol=lf
+packaging/install.cmd text eol=crlf

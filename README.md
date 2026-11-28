@@ -2,9 +2,16 @@
 
 Interactive Kaggle sessions for AI agents: named accounts, meaningful session/job
 handles, live job logs, notebook/file operations, and automatic OAuth renewal.
-Python 3.10+, official `kagglesdk`, MCP SDK 1.x or 2.x. Version **0.3.0**.
+Python 3.11+, official `kagglesdk`, MCP SDK 1.x or 2.x. Version **0.3.0**.
 
 ## Install and connect Codex
+
+From the release ZIP, extract all files and run `install.cmd` on Windows or
+`sh install.sh` on Linux. The installer creates a per-user Python environment
+and adds the MCP server to Codex. See `INSTALL.md` at the top of the extracted
+bundle (in `packaging/` in the source tree).
+
+For development from a checkout:
 
 ```powershell
 pip install -e .
@@ -235,3 +242,6 @@ stop their sessions. The agent smoke checks logs **before code completes**,
 trace correlation and all 10 tools. Multi-account login/logout/rotation are
 covered with isolated synthetic profiles; no second real account is assumed.
 See [TEST_REPORT.md](TEST_REPORT.md) for results and limits.
+
+To rebuild the shareable ZIP and its SHA-256 file, run
+`python scripts/build_release.py` from the checkout with `uv` on PATH.
