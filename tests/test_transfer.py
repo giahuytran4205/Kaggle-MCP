@@ -102,3 +102,23 @@ def test_relay_validates_descriptor_and_remote_paths(tmp_path):
     descriptor.write_text(json.dumps({"put_url": "http://relay", "get_url": "https://relay"}))
     with pytest.raises(ValueError, match="HTTPS"):
         relay_urls(descriptor)
+
+
+def test_kaggle_contents_delete_falls_back_only_for_known_proxy_error(monkeypatch):
+    from unittest.mock import Mock
+    from kaggle_extend_api.tools import JupyterHTTPError, JupyterTools
+
+    tools = JupyterTools("https://proxy.example/k/1/test/proxy")
+    request = Mock(side_effect=JupyterHTTPError("DELETE", "/api/contents/test.txt", 400, "not found"))
+    execute = Mock(return_value={"status": "ok"})
+    monkeypatch.setattr(tools, "_req", request)
+    monkeypatch.setattr(tools, "execute", execute)
+    tools.delete_file("nested/test.txt")
+    assert "nested/test.txt" in execute.call_args.args[0]
+    assert execute.call_args.kwargs["store_history"] is False
+
+    execute.reset_mock()
+    request.side_effect = JupyterHTTPError("DELETE", "/api/contents/test.txt", 403, "forbidden")
+    with pytest.raises(JupyterHTTPError):
+        tools.delete_file("test.txt")
+    execute.assert_not_called()

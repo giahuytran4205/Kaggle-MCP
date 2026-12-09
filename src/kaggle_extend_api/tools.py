@@ -29,6 +29,13 @@ _CHANNEL_SERVER_RE = re.compile(r"^(wss?)://(.*?)/proxy", re.IGNORECASE)
 _CHANNEL_KERNEL_RE = re.compile(r"kernels/([0-9a-f-]+)/channels", re.IGNORECASE)
 
 
+class JupyterHTTPError(ToolError):
+    def __init__(self, method, path, status, detail):
+        super().__init__(f"{method} {path} -> {status}: {detail}")
+        self.status = status
+        self.detail = detail
+
+
 def _cell_source(cell: Dict[str, Any]) -> str:
     source = cell.get("source", "")
     return source if isinstance(source, str) else "".join(source)
@@ -342,22 +349,25 @@ class JupyterTools:
     def delete_file(self, remote_path: str) -> None:
         try:
             self._req("DELETE", self._contents_path(remote_path))
-        except ToolError as exc:
-            if "send2trash" in str(exc):
-                # Kaggle's container has an unwritable trash dir; hard-delete
-                # through the kernel instead.
-                target = "/kaggle/working/" + remote_path.lstrip("/").removeprefix("kaggle/working/")
-                reply = self.execute(
-                    f"import os; os.remove({json.dumps(target)})",
-                    timeout=60,
-                )
-                if reply["status"] != "ok":
-                    raise ToolError(
-                        f"delete {remote_path!r} failed (send2trash broken on Kaggle, "
- f"kernel rm also failed): {reply['error']}"
-                    ) from exc
-                return
-            raise
+        except JupyterHTTPError as exc:
+            # Some Kaggle images reject Contents DELETE even for existing files.
+            if "send2trash" not in exc.detail and not (
+                exc.status == 400 and exc.detail.strip().lower() == "not found"
+            ):
+                raise
+            relative = remote_path.lstrip("/").removeprefix("kaggle/working/")
+            code = (
+                "from pathlib import Path\n"
+                "base = Path('/kaggle/working').resolve()\n"
+                f"target = base / {relative!r}\n"
+                "if not target.parent.resolve().is_relative_to(base):\n"
+                "    raise ValueError('File must be inside /kaggle/working')\n"
+                "target.unlink()\n"
+            )
+            reply = self.execute(f"exec({code!r}, {{}})", timeout=60, store_history=False)
+            if reply["status"] != "ok":
+                error = reply.get("error") or {}
+                raise ToolError(f"Cannot delete {remote_path!r}: {error.get('evalue') or 'kernel operation failed'}") from exc
 
     # ------------------------------------------------------------------
     # notebook editing (contents API, type=notebook)
@@ -522,9 +532,7 @@ class JupyterTools:
         if response.status_code >= 400:
             detail = response.text[:300]
             response.close()
-            raise ToolError(
-                f"{method} {path} -> {response.status_code}: {detail}"
-            )
+            raise JupyterHTTPError(method, path, response.status_code, detail)
         return response
 
     def _ws_url(self, kernel_id: str, session_id: Optional[str] = None) -> str:
