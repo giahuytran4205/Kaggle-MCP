@@ -17,5 +17,9 @@ class SessionError(KaggleExtendError):
     """A kernel-session lifecycle call failed (create/stop/poll/quota/...)."""
 
 
+class SessionDiscoveryUnavailable(SessionError):
+    """Kaggle's editor did not provide an authenticated session listing."""
+
+
 class ToolError(KaggleExtendError):
     """A Jupyter tool call against the live session server failed."""

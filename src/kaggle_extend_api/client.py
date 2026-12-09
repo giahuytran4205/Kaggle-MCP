@@ -27,7 +27,7 @@ from kagglesdk.common.types.operations_service import GetOperationRequest
 
 from kaggle_extend_api.accelerators import canonical_machine_shape
 from kaggle_extend_api.auth import AuthContext, resolve_auth
-from kaggle_extend_api.errors import SessionError, AuthenticationError
+from kaggle_extend_api.errors import SessionError, SessionDiscoveryUnavailable, AuthenticationError
 from kaggle_extend_api.discovery import DiscoveryMixin
 from kaggle_extend_api.session import (
     KernelSession,
@@ -238,7 +238,7 @@ class KaggleSessionClient(DiscoveryMixin):
             raise SessionError("Notebook metadata did not return a valid id")
         try:
             active = self.active_sessions()
-        except AuthenticationError:
+        except SessionDiscoveryUnavailable:
             active = None
         if active is not None:
             matches = [row for row in active if str(row.get("kernelId")) == str(kernel_id)
@@ -252,7 +252,9 @@ class KaggleSessionClient(DiscoveryMixin):
             notebook = self._web_rpc("GetKernel", {"kernelId": kernel_id})
             run_id = notebook.get("mostRecentRunId")
         if not run_id:
-            raise SessionError("Session discovery is unavailable with current auth; use open(mode='create') explicitly. No compute was allocated")
+            if active is None:
+                raise SessionDiscoveryUnavailable("Kaggle did not return a discoverable session for this notebook")
+            raise SessionError("The matching interactive session did not include a run id")
         if not str(run_id).isdigit() or int(run_id) <= 0:
             raise SessionError("GetKernel returned an invalid mostRecentRunId")
         request = GetOperationRequest()
@@ -268,7 +270,7 @@ class KaggleSessionClient(DiscoveryMixin):
         if operation.get("done") and error:
             if error.get("code") == 1 and "clos" in error.get("message", "").lower():
                 if active is None:
-                    raise SessionError("Latest known session is closed, but account-wide discovery is unavailable; use open(mode='create') explicitly. No compute was allocated")
+                    raise SessionDiscoveryUnavailable("Latest known session is closed and account-wide discovery is unavailable")
                 return None
             raise SessionError("Latest operation failed; inspect it before creating new compute")
         session = KernelSession(int(run_id), request.name, slug)

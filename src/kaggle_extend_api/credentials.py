@@ -10,6 +10,7 @@ from pathlib import Path
 
 import requests
 from kagglesdk.kaggle_creds import KaggleCredentials
+from kagglesdk.security.types.oauth_service import ExchangeOAuthTokenRequest
 from kaggle_extend_api.errors import AuthenticationError, LoginRequired
 from kaggle_extend_api.storage import atomic_json, file_lock
 
@@ -40,6 +41,28 @@ class RefreshCredentials(KaggleCredentials):
         except (ValueError, TypeError):
             self._access_token_expiration = None
 
+    def _refresh_oauth(self):
+        with requests.Session() as http:
+            response = http.post("https://www.kaggle.com/api/v1/oauth2/token", data={
+                "grant_type": "refresh_token", "refresh_token": self._refresh_token,
+            }, timeout=(10, 30), allow_redirects=False)
+            try:
+                if response.status_code not in (404, 405):
+                    payload = response.json()
+                    if (response.status_code in (400, 401) and isinstance(payload, dict)
+                            and payload.get("error") in ("invalid_grant", "invalid_token")):
+                        raise LoginRequired("Kaggle refresh grant expired or was revoked; sign in to this account again")
+                    response.raise_for_status()
+                    return payload
+            finally:
+                response.close()
+        request = ExchangeOAuthTokenRequest()
+        request.grant_type = "refresh_token"
+        request.refresh_token = self._refresh_token
+        grant = self._client.security.oauth_client.exchange_oauth_token(request)
+        return {"access_token": grant.access_token, "refresh_token": grant.refresh_token,
+                "expires_in": grant.expires_in}
+
     def get_access_token(self, force=False):
         try:
             with file_lock(self.path):
@@ -52,17 +75,7 @@ class RefreshCredentials(KaggleCredentials):
                 if not force and self._access_token and expiry and expiry > now + timedelta(minutes=5):
                     return self._access_token
                 try:
-                    with requests.Session() as http:
-                        response = http.post("https://www.kaggle.com/api/v1/oauth2/token", data={
-                            "grant_type": "refresh_token", "refresh_token": self._refresh_token},
-                            timeout=(10, 30), allow_redirects=False)
-                        try:
-                            payload = response.json()
-                            if response.status_code in (400, 401) and isinstance(payload, dict) and payload.get("error") in ("invalid_grant", "invalid_token"):
-                                raise LoginRequired("Kaggle refresh grant expired or was revoked; sign in to this account again")
-                            response.raise_for_status()
-                        finally:
-                            response.close()
+                    payload = self._refresh_oauth()
                     token = payload.get("access_token")
                     seconds = payload.get("expires_in")
                     if not isinstance(token, str) or not token or isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:

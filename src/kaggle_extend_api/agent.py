@@ -17,7 +17,7 @@ from typing import Optional
 
 from kaggle_extend_api.accelerators import normalize_accelerator
 from kaggle_extend_api.client import KaggleSessionClient
-from kaggle_extend_api.errors import AuthenticationError, KaggleExtendError, SessionError
+from kaggle_extend_api.errors import AuthenticationError, KaggleExtendError, SessionDiscoveryUnavailable, SessionError
 from kaggle_extend_api.session import KernelSession
 
 
@@ -30,6 +30,9 @@ class AgentError(KaggleExtendError):
 def error_detail(exc):
     if isinstance(exc, AgentError):
         return exc.detail
+    if isinstance(exc, SessionDiscoveryUnavailable):
+        return {"code": "session_discovery_unavailable", "message": str(exc),
+                "next_action": "Connect with a known session_id, or explicitly use open(slug, mode='create') to start a new session. Discovery did not allocate compute."}
     if isinstance(exc, AuthenticationError):
         return {"code": "authentication_required", "message": "Kaggle authentication is unavailable or rejected.",
                 "next_action": "Use kaggle_accounts(action=login, account=...) for missing/revoked login. Temporary refresh/network failures keep credentials; retry without logging in again."}
@@ -192,8 +195,13 @@ class KaggleAgent:
                     "usage": "open(slug) then run(code); omit session for active. Poll job(id) for running tasks. Files use paths relative to /kaggle/working. Stop explicitly when finished.",
                     "restart": "Jobs/logs are in memory. Session IDs are cached per account; reconnect by slug or session_id after restart."}
         if discover:
-            result["remote_sessions"] = [{key: row[key] for key in ("kernelId", "kernelRunId", "type", "sourceType", "accelerator", "isInternetEnabled", "title") if key in row}
-                                         for row in self.client.active_sessions()]
+            try:
+                remote_sessions = self.client.active_sessions()
+            except SessionDiscoveryUnavailable as exc:
+                result["remote_discovery"] = error_detail(exc)
+            else:
+                result["remote_sessions"] = [{key: row[key] for key in ("kernelId", "kernelRunId", "type", "sourceType", "accelerator", "isInternetEnabled", "title") if key in row}
+                                             for row in remote_sessions]
         return result
 
     def notebooks(self, search=None, user=None, page=1, limit=10):
@@ -296,7 +304,10 @@ class KaggleAgent:
         options = {"accelerator": normalize_accelerator(accelerator), "enable_internet": internet}
         with self._lock:
             for entry in reversed(tuple(self._sessions.values())):
-                same = (session_id is not None and entry.value and entry.value.session_id == session_id) or (normalized and entry.slug == normalized)
+                if session_id is not None:
+                    same = entry.value is not None and entry.value.session_id == session_id
+                else:
+                    same = normalized and entry.slug == normalized
                 if same and entry.state not in ("stopped", "inactive"):
                     if session_id is None and entry.options != options:
                         raise AgentError("options_conflict", "This notebook is already managed with different options.", "Use its existing session, or stop it explicitly before reopening with changed options.")

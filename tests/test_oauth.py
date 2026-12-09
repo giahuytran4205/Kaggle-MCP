@@ -37,26 +37,20 @@ def callback(started, **values):
     return local + "/?" + urlencode({"state": query["state"][0], **values})
 
 
-def response(data, code=200):
-    result = requests.Response()
-    result.status_code = code
-    result._content = json.dumps(data).encode()
-    result.headers["Content-Type"] = "application/json"
-    result.close = Mock()
-    return result
-
-
-def fake_exchange(monkeypatch, *, token=None, identity=None):
-    token_response = response(token if token is not None else {
-        "access_token": "SYNTHETIC_ACCESS_ONLY", "refresh_token": "SYNTHETIC_REFRESH_ONLY", "expires_in": 3600})
-    identity_response = response(identity if identity is not None else {"active": True, "username": "alice"})
-    post = Mock(side_effect=[token_response, identity_response])
-    monkeypatch.setattr(requests.Session, "post", post)
-    return post, token_response, identity_response
+def fake_exchange(monkeypatch, *, active=True):
+    service = type(auth.KaggleClient().security.oauth_client)
+    exchange = Mock(return_value=SimpleNamespace(
+        access_token="SYNTHETIC_ACCESS_ONLY", refresh_token="SYNTHETIC_REFRESH_ONLY",
+        expires_in=3600, scope="",
+    ))
+    introspect = Mock(return_value=SimpleNamespace(active=active, username="alice"))
+    monkeypatch.setattr(service, "exchange_oauth_token", exchange)
+    monkeypatch.setattr(service, "introspect_token", introspect)
+    return exchange, introspect
 
 
 def test_callback_exchange_saves_cli_compatible_credentials_and_pkce(login_files, monkeypatch, capsys):
-    post, token_response, identity_response = fake_exchange(monkeypatch)
+    exchange, introspect = fake_exchange(monkeypatch)
     flow = oauth.OAuthLogin()
     opened = Mock(return_value=True)
     started = flow.start(opener=opened, timeout=5)
@@ -71,20 +65,18 @@ def test_callback_exchange_saves_cli_compatible_credentials_and_pkce(login_files
     creds = auth.KaggleCredentials.load(auth.KaggleClient(), str(login_files))
     assert creds.get_username() == "alice"
     assert creds.get_access_token() == "SYNTHETIC_ACCESS_ONLY"
-    request = post.call_args_list[0]
-    assert request.args[0] == "https://www.kaggle.com/api/v1/oauth2/token"
-    fields = request.kwargs["data"]
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(fields["code_verifier"].encode()).digest()).decode().rstrip("=")
+    request = exchange.call_args.args[0]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(request.code_verifier.encode()).digest()).decode()
     query = parse_qs(urlsplit(started["authorization_url"]).query)
     assert challenge == query["code_challenge"][0]
-    assert fields["client_id"] == query["client_id"][0] == "kagglesdk"
-    assert fields["redirect_uri"] == query["redirect_uri"][0]
-    assert request.kwargs["allow_redirects"] is False and request.kwargs["timeout"] == (10, 30)
-    assert token_response.close.called and identity_response.close.called
+    assert query["client_id"][0] == "kagglesdk"
+    assert request.grant_type == "authorization_code"
+    assert request.code == "SYNTHETIC_CODE_ONLY"
+    assert introspect.call_args.args[0].token == "SYNTHETIC_ACCESS_ONLY"
     text = capsys.readouterr()
     assert "SYNTHETIC_" not in text.out + text.err + reply.text + json.dumps(flow.status())
     opened.assert_called_once_with(started["authorization_url"])
-    host = urlsplit(fields["redirect_uri"])
+    host = urlsplit(query["redirect_uri"][0])
     with socket.socket() as connection:
         assert connection.connect_ex(("127.0.0.1", host.port)) != 0
 
@@ -116,7 +108,7 @@ def test_declined_consent_preserves_existing_credentials(login_files):
 def test_failed_introspection_does_not_replace_credentials_or_expose_tokens(login_files, monkeypatch):
     login_files.parent.mkdir(parents=True)
     login_files.write_text("existing file")
-    fake_exchange(monkeypatch, identity={"active": False, "username": "alice"})
+    fake_exchange(monkeypatch, active=False)
     flow = oauth.OAuthLogin()
     started = flow.start(launch_browser=False, timeout=5)
     reply = requests.get(callback(started, code="synthetic"), timeout=5)

@@ -1,6 +1,6 @@
 """Read-only notebook/session metadata with SDK auth only. No cookie fallback."""
 import requests
-from kaggle_extend_api.errors import AuthenticationError, SessionError
+from kaggle_extend_api.errors import SessionDiscoveryUnavailable, SessionError
 
 
 class DiscoveryMixin:
@@ -19,8 +19,8 @@ class DiscoveryMixin:
         try:
             response = http.post("https://www.kaggle.com/api/i/kernels.KernelsService/" + method,
                                  json=payload, timeout=(10, 30), allow_redirects=False)
-            if response.status_code in (401, 403):
-                raise AuthenticationError("Session discovery is unavailable with current SDK authorization; connect by saved session id or explicitly create a new session")
+            if response.status_code in (401, 403, 404):
+                raise SessionDiscoveryUnavailable("Kaggle's editor did not expose its session metadata to the SDK")
             if response.status_code != 200:
                 raise SessionError(f"Session discovery failed (HTTP {response.status_code})")
             result = response.json()
@@ -31,7 +31,7 @@ class DiscoveryMixin:
                 try:
                     user = identity.json() if identity.status_code == 200 else {}
                     if not isinstance(user, dict) or not str(user.get("id")).isdigit() or int(user["id"]) <= 0:
-                        raise AuthenticationError("Anonymous empty discovery response; account-wide discovery cannot be confirmed")
+                        raise SessionDiscoveryUnavailable("Anonymous empty discovery response; account-wide discovery cannot be confirmed")
                 finally:
                     identity.close()
             return result

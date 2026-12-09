@@ -11,7 +11,7 @@ import pytest
 
 from kaggle_extend_api import KaggleAgent, KernelSession
 from kaggle_extend_api.agent import AgentError, error_detail
-from kaggle_extend_api.errors import AuthenticationError, SessionError, ToolError
+from kaggle_extend_api.errors import AuthenticationError, SessionDiscoveryUnavailable, SessionError, ToolError
 from kaggle_extend_api.tools import JupyterTools
 from test_mcp import StdioClient
 from helpers import fake_client, response
@@ -245,7 +245,7 @@ def test_notebook_discovery_compact_errors_redact_and_status_needs_no_auth():
 def test_latest_interactive_discovery_and_closed_operation():
     client = fake_client()
     client._web_rpc = Mock(return_value={"id": 123, "currentRunId": 999, "mostRecentRunId": 456})
-    client.active_sessions = Mock(side_effect=AuthenticationError("web discovery unavailable"))
+    client.active_sessions = Mock(side_effect=SessionDiscoveryUnavailable("web discovery unavailable"))
     operation = Mock(return_value=SimpleNamespace(to_dict=lambda: {
         "done": True, "response": {"jupyterUrl": "https://proxy.invalid/k/secret/proxy"}}))
     client._refresh_auth = Mock()
@@ -265,7 +265,7 @@ def test_account_discovery_rejects_anonymous_empty_success():
     anonymous = response({"quotaLimits": {"cpuInteractive": 5}})
     identity = response({})
     http = SimpleNamespace(cookies=[], post=Mock(side_effect=[anonymous, identity]))
-    with pytest.raises(AuthenticationError, match="[Aa]nonymous empty"):
+    with pytest.raises(SessionDiscoveryUnavailable, match="[Aa]nonymous empty"):
         client._post_web_rpc(http, "ListKernelSessions", {})
     assert identity.close.called and anonymous.close.called
     http.post = Mock(side_effect=[response({}), response({"id": 123})])
