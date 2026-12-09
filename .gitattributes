@@ -1,2 +1,2 @@
-packaging/install.sh text eol=lf
-packaging/install.cmd text eol=crlf
+scripts/release/installer/install.sh text eol=lf
+scripts/release/installer/install.cmd text eol=crlf

@@ -1,15 +1,17 @@
-"""Build the wheel and ZIP installer using uv."""
+"""Build the wheel and ZIP installer from the current Python environment."""
 
 import argparse
 import hashlib
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import zipfile
 
 
-ROOT = Path(__file__).resolve().parents[1]
-INSTALLER_FILES = ("INSTALL.md", "install.cmd", "install.sh", "install.py", "register_codex.py")
+RELEASE = Path(__file__).resolve().parent
+ROOT = RELEASE.parents[1]
+INSTALLER_FILES = ("install.cmd", "install.sh", "install.py", "register_codex.py")
 
 
 def main():
@@ -20,7 +22,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as build_dir:
         subprocess.run(
-            ["uv", "build", "--wheel", "--no-sources", "--out-dir", build_dir],
+            [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir", build_dir],
             cwd=ROOT, check=True,
         )
         wheel, = Path(build_dir).glob("kaggle_extend_api-*-py3-none-any.whl")
@@ -29,7 +31,10 @@ def main():
         bundle = dest / f"{prefix}-windows-linux.zip"
         with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name in INSTALLER_FILES:
-                archive.write(ROOT / "packaging" / name, f"{prefix}/{name}")
+                archive.write(RELEASE / "installer" / name, f"{prefix}/{name}")
+            archive.write(ROOT / "docs/install.md", f"{prefix}/INSTALL.md")
+            for doc in sorted((ROOT / "docs").glob("*.md")):
+                archive.write(doc, f"{prefix}/docs/{doc.name}")
             for path in (ROOT / "README.md", ROOT / "LICENSE", wheel):
                 archive.write(path, f"{prefix}/{path.name}")
 

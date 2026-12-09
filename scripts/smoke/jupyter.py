@@ -1,7 +1,7 @@
 """Opt-in live low-level Python API smoke test. Uses CPU and always stops its sessions.
 
-Run: python scripts/smoke_live.py username/notebook-slug
-For the agent MCP smoke use scripts/smoke_agent_live.py.
+Run: python scripts/smoke/jupyter.py username/notebook-slug
+For the agent MCP smoke use scripts/smoke/mcp_stdio.py.
 """
 
 import argparse

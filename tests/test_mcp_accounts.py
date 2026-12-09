@@ -70,7 +70,7 @@ mcp_server.serve()
         assert status["status"] == "logged_out"
         assert not accounts.credential_path("research").exists()
         tools = client.request("tools/list", {})["tools"]
-        assert len(tools) == 10
+        assert len(tools) == 12
         for tool in tools:
             fields = tool["inputSchema"].get("properties", {})
             assert "account" in fields

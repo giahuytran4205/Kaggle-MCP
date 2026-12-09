@@ -27,8 +27,9 @@ from kagglesdk.common.types.operations_service import GetOperationRequest
 
 from kaggle_extend_api.accelerators import canonical_machine_shape
 from kaggle_extend_api.auth import AuthContext, resolve_auth
-from kaggle_extend_api.errors import SessionError, SessionDiscoveryUnavailable, AuthenticationError
+from kaggle_extend_api.errors import AuthenticationError, SessionDiscoveryUnavailable, SessionError
 from kaggle_extend_api.discovery import DiscoveryMixin
+from kaggle_extend_api.notebook_config import NotebookConfigMixin
 from kaggle_extend_api.session import (
     KernelSession,
     operation_result,
@@ -129,7 +130,7 @@ def _find_request_class(method_name: str) -> Optional[type]:
         f"{camel}Request"
     )
 
-class KaggleSessionClient(DiscoveryMixin):
+class KaggleSessionClient(DiscoveryMixin, NotebookConfigMixin):
     """Client for Kaggle interactive notebook sessions.
 
     Auth resolution mirrors the kaggle CLI: explicit token argument,

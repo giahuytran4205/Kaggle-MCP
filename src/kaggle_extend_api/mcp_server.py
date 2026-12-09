@@ -18,13 +18,13 @@ except ModuleNotFoundError as exc:
 mcp = MCPServer("kaggle-extend-api", instructions=(
     "Use kaggle_accounts to list/login/use/logout accounts. OAuth refreshes automatically; "
     "access-token expiry needs no new consent. Missing/revoked refresh grants need login. "
-    "Use kaggle_open(slug,name=...) then kaggle_run(code,name=...). Every operation accepts account "
+    "Use kaggle_notebook_config to create notebooks or attach competitions. Use kaggle_open then kaggle_run. "
+    "Use kaggle_transfer for large files. Every operation accepts account "
     "and/or session/job selectors. Handles embed account; explicit selectors never change identity. "
     "Read kaggle_job(id,action=logs,offset=cursor,wait=20) DURING execution. trace shows timestamps, "
     "kernel/message IDs and events. No log files need syncing. action=list finds jobs; interrupt targets a job kernel. "
     "Never resubmit code to read logs. Code errors have execution_status=error. "
     "URLs stay internal. kaggle_stop releases compute. Paths are relative to /kaggle/working. "
-    "Persistence control and browser-cookie extraction were removed; tools never change persistence. "
     "Session IDs are cached per account; bounded job/log history lives in this MCP process only."
 ))
 runtime = AccountRuntime()
@@ -90,6 +90,18 @@ def kaggle_notebooks(search: Optional[str] = None, user: Optional[str] = None, p
     return runtime.agent(account).notebooks(search, user, page, limit)
 
 
+@tool(destructive=True)
+def kaggle_notebook_config(action: Literal["get", "create", "update"], slug: str,
+                           title: Optional[str] = None, source_path: Optional[str] = None,
+                           competitions: Optional[list[str]] = None, accelerator: Optional[str] = None,
+                           internet: Optional[bool] = None, account: Optional[str] = None) -> Dict[str, Any]:
+    """Read saved notebook settings, create a private Python notebook, or add competition inputs by Quick Save. source_path is a local .ipynb; updates preserve existing attachments. Rules are accepted on Kaggle.com. Use the returned slug to open a fresh session."""
+    return runtime.agent(account).notebook_config(
+        action, slug, title=title, source_path=source_path, competitions=competitions,
+        accelerator=accelerator, internet=internet,
+    )
+
+
 @tool(read_only=True)
 def kaggle_quota(account: Optional[str] = None, session: Optional[str] = None, job: Optional[str] = None) -> Dict[str, Any]:
     """Read GPU/TPU quota for selected account or session/job owner; no persistence control."""
@@ -99,10 +111,13 @@ def kaggle_quota(account: Optional[str] = None, session: Optional[str] = None, j
 @tool()
 def kaggle_open(slug: Optional[str] = None, session_id: Optional[int] = None, name: Optional[str] = None,
                 account: Optional[str] = None, accelerator: str = "cpu", internet: bool = False,
-                mode: Literal["auto", "connect", "create"] = "auto", wait: float = 2) -> Dict[str, Any]:
-    """Open/connect notebook for account with meaningful name (defaults slug). Named session/open-job returned, URL internal. auto reuses; connect never allocates; create explicitly allocates. Persistence untouched. Poll job; never repeat allocation blindly."""
-    return runtime.agent(account).open(slug, session_id=session_id, name=name, accelerator=accelerator,
-                                       internet=internet, mode=mode, wait=wait)
+                mode: Literal["auto", "connect", "create"] = "auto", wait: float = 2,
+                strict_accelerator: bool = False, require_competitions: Optional[list[str]] = None) -> Dict[str, Any]:
+    """Open an existing notebook session or allocate one. auto reuses; connect never allocates; create explicitly allocates. strict_accelerator checks actual hardware; require_competitions checks mounted slugs. A failed requirement stops only compute allocated by this call. Poll the returned job."""
+    return runtime.agent(account).open(
+        slug, session_id=session_id, name=name, accelerator=accelerator, internet=internet,
+        mode=mode, wait=wait, strict_accelerator=strict_accelerator, require_competitions=require_competitions,
+    )
 
 
 @tool(destructive=True)
@@ -118,6 +133,16 @@ def kaggle_job(id: Optional[str] = None, action: Literal["logs", "trace", "list"
                offset: int = 0, max_chars: int = 6000, limit: int = 50) -> Dict[str, Any]:
     """Live logs (no file sync): use cursor as offset; wait returns on output/completion. trace adds timing/kernel/message/events; list filters account/session; interrupt targets job's kernel (affects shared-kernel work). Latest 1M chars/256 events, 64 jobs/process. Flush prints/use python -u to avoid Python buffering."""
     return runtime.agent(account, session, id, local=action != "interrupt").job(id, action=action, session=session, wait=wait, offset=offset, max_chars=max_chars, limit=limit)
+
+
+@tool(destructive=True)
+def kaggle_transfer(direction: Literal["upload", "download"], path: str, local: str,
+                    relay: Optional[str] = None, session: Optional[str] = None, job: Optional[str] = None,
+                    account: Optional[str] = None, timeout: float = 900, wait: float = 2) -> Dict[str, Any]:
+    """Transfer a file under /kaggle/working through Jupyter or an HTTPS relay. Jupyter uses chunked upload and binary download. relay is a local JSON path with presigned put_url and get_url. Relay requires Kaggle Internet. Poll the job for bytes and SHA-256."""
+    return runtime.agent(account, session, job).transfer(
+        direction, path, local, relay=relay, session=session, job=job, timeout=timeout, wait=wait,
+    )
 
 
 @tool(destructive=True)

@@ -516,7 +516,7 @@ class JupyterTools:
     def _req(self, method: str, path: str, **kwargs) -> requests.Response:
         url = self.base_url + path
         try:
-            response = self._http.request(method, url, timeout=self.timeout, **kwargs)
+            response = self._http.request(method, url, timeout=kwargs.pop("timeout", self.timeout), **kwargs)
         except requests.RequestException as exc:
             raise ToolError(f"{method} {path} failed: {exc}") from exc
         if response.status_code >= 400:

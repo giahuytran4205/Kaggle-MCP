@@ -5,20 +5,24 @@ resubmitting code after a tool timeout. A server restart does not stop compute;
 reattach with the numeric Kaggle session id returned by open/status.
 """
 
-import math
 import ast
+import math
 import re
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from kaggle_extend_api.accelerators import normalize_accelerator
 from kaggle_extend_api.client import KaggleSessionClient
 from kaggle_extend_api.errors import AuthenticationError, KaggleExtendError, SessionDiscoveryUnavailable, SessionError
+from kaggle_extend_api.notebook_config import competition_slugs, rules_urls
 from kaggle_extend_api.session import KernelSession
+from kaggle_extend_api.session_probe import inspect_runtime
+from kaggle_extend_api.transfer import TransferUncertain, relay_urls, remote_file, transfer
 
 
 class AgentError(KaggleExtendError):
@@ -32,7 +36,7 @@ def error_detail(exc):
         return exc.detail
     if isinstance(exc, SessionDiscoveryUnavailable):
         return {"code": "session_discovery_unavailable", "message": str(exc),
-                "next_action": "Connect with a known session_id, or explicitly use open(slug, mode='create') to start a new session. Discovery did not allocate compute."}
+                "next_action": "Connect by session_id or explicitly use mode='create' to allocate a session."}
     if isinstance(exc, AuthenticationError):
         return {"code": "authentication_required", "message": "Kaggle authentication is unavailable or rejected.",
                 "next_action": "Use kaggle_accounts(action=login, account=...) for missing/revoked login. Temporary refresh/network failures keep credentials; retry without logging in again."}
@@ -96,6 +100,7 @@ class _Session:
     tools: object = None
     create_attempted: bool = False
     name: str = ""
+    runtime: Optional[dict] = None
 
 
 @dataclass
@@ -181,6 +186,8 @@ class KaggleAgent:
             result["session_id"] = entry.value.session_id
         if entry.busy:
             result["job"] = entry.busy
+        if entry.runtime is not None:
+            result["runtime"] = entry.runtime
         return result
 
     def status(self, *, discover=False, session=None, job=None):
@@ -196,12 +203,12 @@ class KaggleAgent:
                     "restart": "Jobs/logs are in memory. Session IDs are cached per account; reconnect by slug or session_id after restart."}
         if discover:
             try:
-                remote_sessions = self.client.active_sessions()
+                remote = self.client.active_sessions()
             except SessionDiscoveryUnavailable as exc:
                 result["remote_discovery"] = error_detail(exc)
             else:
-                result["remote_sessions"] = [{key: row[key] for key in ("kernelId", "kernelRunId", "type", "sourceType", "accelerator", "isInternetEnabled", "title") if key in row}
-                                             for row in remote_sessions]
+                fields = ("kernelId", "kernelRunId", "type", "sourceType", "accelerator", "isInternetEnabled", "title")
+                result["remote_sessions"] = [{key: row[key] for key in fields if key in row} for row in remote]
         return result
 
     def notebooks(self, search=None, user=None, page=1, limit=10):
@@ -222,6 +229,19 @@ class KaggleAgent:
         items = response.get("kernels", [])
         return {"items": [{k: item[k] for k in ("ref", "title", "language", "kernelType", "isPrivate") if k in item}
                           for item in items], "page": page, "has_more": bool(response.get("nextPageToken")) or len(items) == limit}
+
+    def notebook_config(self, action, slug, **options):
+        if action == "get":
+            return self.client.notebook_config(action, slug, **options)
+        with self._lock:
+            ref = self.client._normalize_slug(slug).lower()
+            if any(entry.slug.lower() == ref and entry.state not in ("stopped", "inactive")
+                   and (entry.value or entry.busy) for entry in self._sessions.values()):
+                raise AgentError(
+                    "notebook_busy", "This notebook has an interactive session managed by this MCP.",
+                    "Stop the session before saving a new notebook version.",
+                )
+            return self.client.notebook_config(action, ref, **options)
 
     def quota(self):
         return self.client.quota()
@@ -276,7 +296,7 @@ class KaggleAgent:
                     job.error = error_detail(exc)
                     if kind == "open" and entry.state != "stopped":
                         entry.state = "error"
-                    elif kind == "run" and entry.state != "stopped":
+                    elif (kind == "run" or isinstance(exc, TransferUncertain)) and entry.state != "stopped":
                         entry.state = "uncertain"
                 finally:
                     with self._lock:
@@ -287,21 +307,24 @@ class KaggleAgent:
             threading.Thread(target=work, name=f"kaggle-{job.id}", daemon=True).start()
         return job.id
 
-    def open(self, slug=None, *, session_id=None, name=None, accelerator="cpu", internet=False, mode="auto", wait=2):
+    def open(self, slug=None, *, session_id=None, name=None, accelerator="cpu", internet=False,
+             mode="auto", wait=2, strict_accelerator=False, require_competitions=None):
         _number(wait, 0, 20, "wait")
         if mode not in ("auto", "connect", "create"):
             raise ValueError("mode must be auto/connect/create")
-        normalize_accelerator(accelerator)
+        shape = normalize_accelerator(accelerator)
+        competitions = competition_slugs(require_competitions)
         if session_id is not None:
             _number(session_id, 1, 10**15, "session_id")
             if not isinstance(session_id, int):
                 raise ValueError("session_id must be an integer")
-            if accelerator != "cpu" or internet:
-                raise ValueError("Reconnecting cannot change accelerator/internet")
+            if (shape and not strict_accelerator) or internet:
+                raise ValueError("Reconnecting cannot change accelerator/internet. Use strict_accelerator to verify existing hardware.")
         elif not slug:
             raise ValueError("Provide slug or session_id")
         normalized = self.client._normalize_slug(slug) if slug else ""
-        options = {"accelerator": normalize_accelerator(accelerator), "enable_internet": internet}
+        options = {"accelerator": shape, "enable_internet": internet,
+                   "strict_accelerator": strict_accelerator, "require_competitions": sorted(competitions)}
         with self._lock:
             for entry in reversed(tuple(self._sessions.values())):
                 if session_id is not None:
@@ -309,16 +332,20 @@ class KaggleAgent:
                 else:
                     same = normalized and entry.slug == normalized
                 if same and entry.state not in ("stopped", "inactive"):
+                    if entry.state == "error" and entry.value is None and not entry.create_attempted:
+                        entry.state = "inactive"  # Previous open failed before allocation.
+                        continue
                     if session_id is None and entry.options != options:
                         raise AgentError("options_conflict", "This notebook is already managed with different options.", "Use its existing session, or stop it explicitly before reopening with changed options.")
                     if entry.state == "error" and session_id is None:
-                        if entry.value is None and not entry.create_attempted:
-                            entry.state = "inactive"  # Discovery failed before any allocation.
-                            continue
                         raise AgentError("open_failed", "Previous open failed; compute may still exist.", "Inspect status and reconnect by numeric session_id, or stop the recorded session before creating another.")
                     if entry.state not in ("error", "uncertain"):
+                        result = {**self._summary(entry), "reused": True}
+                        if session_id is not None and (strict_accelerator or competitions):
+                            self._entry(entry.handle, ready=True, idle=True)
+                            result["runtime"] = self._verify_runtime(entry, shape, strict_accelerator, competitions)
                         self._active = entry.handle
-                        return {**self._summary(entry), "reused": True}
+                        return result
                     # Reattach explicitly after a readiness timeout. The old
                     # slot stays available for stop; no create is issued.
             title = name or normalized.rsplit("/", 1)[-1] or f"session-{session_id}"
@@ -328,11 +355,11 @@ class KaggleAgent:
             self._active = handle
 
             def create(task):
+                allocated = False
                 if session_id is None:
                     found = self.client.find_session(normalized) if mode != "create" else None
                     if found:
                         entry.value = found
-                        entry.options = options
                     else:
                         if mode == "connect":
                             raise AgentError("no_live_session", "No live latest session was found for this notebook.", "Use open(slug, mode='create') if you want to allocate compute.")
@@ -340,27 +367,64 @@ class KaggleAgent:
                         try:
                             entry.value = self.client.create_session(normalized, accelerator=accelerator, enable_internet=internet,
                                                                       wait=False)
+                            allocated = True
                         except SessionError as exc:
                             response = getattr(exc.__cause__, "response", None)
                             if response is not None and response.status_code == 409:
                                 entry.create_attempted = False  # Server explicitly rejected allocation.
                                 raise AgentError("notebook_busy", "Kaggle reports an existing or terminating session for this notebook. No new session was created.",
                                                  "Discover/reconnect to its existing session, or wait for termination before explicitly retrying. Account-wide discovery may require web auth.") from None
+                            if response is not None and response.status_code in (403, 404):
+                                entry.create_attempted = False
+                                raise AgentError(
+                                    "notebook_unavailable", "Kaggle rejected access to this notebook.",
+                                    "Check the selected account and slug. Use kaggle_notebook_config(action='create') for a new notebook and accept any required competition rules.",
+                                ) from None
                             raise
                 else:
                     entry.value = KernelSession(session_id, f"operations/create-kernel-session/{session_id}", normalized)
                 if entry.value.state != "ready":
                     self.client.wait_session(entry.value)
+                entry.tools = entry.value.tools
+                if strict_accelerator or competitions:
+                    try:
+                        entry.runtime = self._verify_runtime(entry, shape, strict_accelerator, competitions)
+                    except AgentError as exc:
+                        with self._lock:
+                            if allocated and entry.state != "stopped":
+                                try:
+                                    self.client.stop_session(entry.value.session_id)
+                                    entry.state = "stopped"
+                                except KaggleExtendError:
+                                    exc.detail["next_action"] += " Automatic stop failed. Use kaggle_stop with the returned session handle."
+                            exc.detail["new_session_stopped"] = allocated and entry.state == "stopped"
+                        raise
                 with self._lock:
                     if entry.state == "stopped":
                         raise AgentError("session_stopped", "Session was stopped while opening.", "Open a new session when needed.")
-                    entry.tools = entry.value.tools
                     entry.state = "ready"
-                return {"session": entry.handle, "slug": entry.slug, "state": entry.state,
-                        "session_id": entry.value.session_id,
-                        "connection": "existing" if session_id is not None or (mode != "create" and found) else "created"}
+                    result = self._summary(entry)
+                    result.pop("job", None)
+                    return {**result, "connection": "created" if allocated else "existing"}
             job_id = self._submit(entry, "open", create, wait, name="open-" + _label(title))
         return self.job(job_id, wait=wait)
+
+    def _verify_runtime(self, entry, shape, strict_accelerator, competitions):
+        try:
+            report = inspect_runtime(entry.tools, shape, competitions)
+        except (KaggleExtendError, ValueError, KeyError, IndexError):
+            report = {"accelerator_matches": None, "missing_competitions": None}
+        match = report["accelerator_matches"]
+        missing = report["missing_competitions"]
+        if (strict_accelerator and match is not True) or (competitions and (missing is None or missing)):
+            error = AgentError(
+                "runtime_requirements_unmet", "Kaggle did not provide or verify the requested hardware and competition inputs.",
+                "Check accelerator eligibility and notebook inputs, then open a fresh session with the correct settings.",
+            )
+            error.detail.update(requested_accelerator=shape or "cpu", runtime=report,
+                                rules_urls=rules_urls(missing if missing is not None else competitions))
+            raise error
+        return report
 
     def run(self, code, *, session=None, job=None, name=None, timeout=300, wait=2):
         if not isinstance(code, str) or not code.strip():
@@ -490,6 +554,29 @@ class KaggleAgent:
                 if other.value and other.value.session_id == entry.value.session_id:
                     other.state = "stopped"
             return self._summary(entry)
+
+    def transfer(self, direction, path, local, *, relay=None, session=None, job=None, timeout=900, wait=2):
+        """Start a file transfer through Jupyter or an HTTPS relay."""
+        if direction not in ("upload", "download"):
+            raise ValueError("direction must be upload/download")
+        if not local:
+            raise ValueError("A local path is required")
+        _number(timeout, 1, 86400, "timeout")
+        _number(wait, 0, 20, "wait")
+        path = remote_file(path)
+        destination = Path(local).expanduser().absolute()
+        if direction == "upload" and not destination.is_file():
+            raise ValueError("Local upload source must be a regular file")
+        urls = relay_urls(relay) if relay is not None else None
+        with self._lock:
+            entry = self._entry(session, job=job, ready=True, idle=True)
+
+            def copy(task):
+                return transfer(entry.tools, direction, path, destination, relay=urls, timeout=timeout,
+                                on_event=lambda event: self._event(task, event))
+
+            job_id = self._submit(entry, "transfer", copy, wait, name=f"{direction}-{destination.name}")
+        return self.job(job_id, wait=wait)
 
     def files(self, action="list", path="/", *, local=None, text=None, session=None, job=None, offset=0, limit=None):
         """Contents API paths relative to /kaggle/working, never Python execution."""

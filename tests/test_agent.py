@@ -297,7 +297,7 @@ def test_default_stdio_has_small_tools_and_actionable_validation():
         assert "kaggle_open" in initialized["instructions"]
         client.notify("notifications/initialized")
         tools = client.request("tools/list", {})["tools"]
-        assert len(tools) == 10
+        assert len(tools) == 12
         assert all("url" not in t["inputSchema"].get("properties", {}) for t in tools)
         listed = client.request("tools/call", {"name": "kaggle_status", "arguments": {}})
         assert not listed.get("isError")
@@ -307,7 +307,7 @@ def test_default_stdio_has_small_tools_and_actionable_validation():
         assert not listed.get("structuredContent")
         invalid = client.request("tools/call", {"name": "kaggle_files", "arguments": {"action": "invalid"}})
         assert invalid["isError"]
-        assert len(client.request("tools/list", {})["tools"]) == 10
+        assert len(client.request("tools/list", {})["tools"]) == 12
     finally:
         client.close()
 

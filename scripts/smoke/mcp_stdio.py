@@ -6,6 +6,7 @@ URL or credentials are printed or written. Run from an installed checkout.
 """
 
 import argparse
+import hashlib
 import json
 import queue
 import subprocess
@@ -20,7 +21,8 @@ from kaggle_extend_api import KaggleSessionClient
 
 
 class Wire:
-    def __init__(self):
+    def __init__(self, account):
+        self.account = account
         self.process = subprocess.Popen([sys.executable, "-m", "kaggle_extend_api.cli", "mcp"],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         text=True, encoding="utf-8")
@@ -53,6 +55,8 @@ class Wire:
         raise TimeoutError("MCP tool response deadline exceeded")
 
     def call(self, tool_name, **args):
+        if self.account:
+            args.setdefault("account", self.account)
         print("CALL", tool_name, flush=True)
         response = self.request("tools/call", {"name": tool_name, "arguments": args})
         if response.get("isError"):
@@ -87,8 +91,9 @@ class Wire:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("slug", help="existing notebook dedicated to tests")
+    parser.add_argument("--account", help="named Kaggle account")
     args = parser.parse_args()
-    wire = Wire()
+    wire = Wire(args.account)
     session_id = None
     prefix = "kea_agent_" + uuid.uuid4().hex[:10]
     try:
@@ -97,7 +102,8 @@ def main():
         assert wire.call("kaggle_status")["sessions"] == []
         owner = args.slug.split("/")[0]
         assert wire.call("kaggle_notebooks", user=owner, limit=2)["items"]
-        pending = wire.call("kaggle_open", slug=args.slug, mode="create", wait=0)
+        assert wire.call("kaggle_notebook_config", action="get", slug=args.slug)["slug"] == args.slug
+        pending = wire.call("kaggle_open", slug=args.slug, mode="create", strict_accelerator=True, wait=0)
         try:
             ready = wire.finish(pending)
         finally:
@@ -105,9 +111,10 @@ def main():
             session_id = next((s.get("session_id") for s in state["sessions"] if s.get("session_id")), None)
         assert ready["result"]["connection"] == "created"
         print("Created CPU session:", session_id, flush=True)
-        assert wire.call("kaggle_open", slug=args.slug)["reused"]
+        assert ready["result"]["runtime"]["accelerator_matches"] is True
+        assert wire.call("kaggle_open", slug=args.slug, strict_accelerator=True)["reused"]
         # Fresh client must independently discover its id/URL without create.
-        fresh = KaggleSessionClient()
+        fresh = KaggleSessionClient(account=args.account)
         discovered = fresh.find_session(args.slug, timeout=30)
         assert discovered and discovered.session_id == session_id
         assert discovered.tools.server_info()
@@ -140,6 +147,13 @@ def main():
             assert local.read_text() == "hello Kaggle agent"
             wire.call("kaggle_files", action="upload", path=prefix + "/upload.txt", local=str(local))
             wire.call("kaggle_files", action="delete", path=prefix + "/upload.txt")
+            data = bytes(range(256)) * 8193
+            local.write_bytes(data)
+            remote = prefix + "/transfer.bin"
+            sent = wire.finish(wire.call("kaggle_transfer", direction="upload", path=remote, local=str(local), wait=0))
+            assert sent["result"]["sha256"] == hashlib.sha256(data).hexdigest()
+            wire.finish(wire.call("kaggle_transfer", direction="download", path=remote, local=str(local), wait=0))
+            assert local.read_bytes() == data
         nb = prefix + "/test.ipynb"
         wire.call("kaggle_notebook", action="append", path=nb, source="print(1)")
         assert len(wire.call("kaggle_notebook", action="list", path=nb)["cells"]) == 1
@@ -152,7 +166,7 @@ def main():
         assert long["text"] + rest["text"] == "x" * 7000 + "\n"
         error = wire.finish(wire.call("kaggle_run", code="raise ValueError('KEA_EXPECTED')"))
         assert error["execution_status"] == "error" and "KEA_EXPECTED" in error["text"]
-        print("PASS all 10 agent tools, files/notebook CRUD, paged output, code error", flush=True)
+        print("PASS notebook settings, strict CPU, live jobs, chunked upload and binary download", flush=True)
     finally:
         if session_id:
             try:
@@ -163,7 +177,7 @@ def main():
                     wire.call("kaggle_stop")
                     print("Stopped CPU session:", session_id, flush=True)
                 except Exception:
-                    KaggleSessionClient().stop_session(session_id)
+                    KaggleSessionClient(account=args.account).stop_session(session_id)
                     print("Stopped CPU session through fallback:", session_id, flush=True)
         wire.close()
 

@@ -16,6 +16,8 @@ MACHINE_SHAPES = {
     "nvidiah100",
     "nvidiartxpro6000",
     "tpu1vmv38",
+    "tpuv5e8",
+    "tpuv6e8",
 }
 
 ALIASES = {
@@ -36,6 +38,8 @@ ALIASES = {
     "tpu": "Tpu1VmV38",
     "tpu1vmv38": "Tpu1VmV38",
     "tpu-v3-8": "Tpu1VmV38",
+    "tpu-v5e-8": "TpuV5E8",
+    "tpu-v6e-8": "TpuV6E8",
 }
 
 
@@ -56,7 +60,7 @@ def normalize_accelerator(value):
         for shape in (
             "NvidiaTeslaT4", "NvidiaTeslaP100", "NvidiaTeslaT4Highmem",
             "NvidiaL4", "NvidiaL4X1", "NvidiaTeslaA100", "NvidiaH100",
-            "NvidiaRtxPro6000", "Tpu1VmV38",
+            "NvidiaRtxPro6000", "Tpu1VmV38", "TpuV5E8", "TpuV6E8",
         ):
             if shape.lower() == key:
                 return shape
