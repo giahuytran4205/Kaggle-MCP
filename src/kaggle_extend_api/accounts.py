@@ -51,7 +51,8 @@ def register(account, username, *, activate=True):
     account = account_name(account)
     with file_lock(_path()):
         data = _metadata()
-        data.setdefault("profiles", {})[account] = {"username": username, "logged_out": False}
+        profile = data.setdefault("profiles", {}).setdefault(account, {})
+        profile.update(username=username, logged_out=False)
         if activate:
             data["active"] = account
         atomic_json(_path(), data)
@@ -72,9 +73,34 @@ def list_accounts():
                 username = json.loads(path.read_text(encoding="utf-8")).get("username")
             except (OSError, ValueError, AttributeError):
                 pass
-        items.append({"account": name, "username": username,
-                      "logged_in": path.is_file() and not profile.get("logged_out", False)})
+        item = {"account": name, "username": username,
+                "logged_in": path.is_file() and not profile.get("logged_out", False)}
+        if profile.get("display_name"):
+            item["display_name"] = profile["display_name"]
+        items.append(item)
     return {"active_account": selected(), "accounts": items}
+
+
+def set_display_name(account, display_name):
+    """Update the dashboard label without changing the account identifier."""
+    account = account_name(account)
+    if not isinstance(display_name, str):
+        raise ValueError("Invalid display name")
+    display_name = display_name.strip()
+    if len(display_name) > 64 or (display_name and not display_name.isprintable()):
+        raise ValueError("Invalid display name")
+    with file_lock(_path()):
+        data = _metadata()
+        profiles = data.setdefault("profiles", {})
+        if account not in profiles and (account != "default" or not credential_path(account).is_file()):
+            raise ValueError("Unknown account")
+        profile = profiles.setdefault(account, {})
+        if display_name:
+            profile["display_name"] = display_name
+        else:
+            profile.pop("display_name", None)
+        atomic_json(_path(), data)
+    return {"account": account, "display_name": display_name}
 
 
 def use(account):

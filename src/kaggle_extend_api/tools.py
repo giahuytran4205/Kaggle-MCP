@@ -208,7 +208,7 @@ class JupyterTools:
                 if on_event:
                     if msg_type == "stream":
                         on_event({"type": "stream", "stream": content.get("name", "stdout"), "text": content.get("text", "")})
-                    elif msg_type in ("execute_result", "display_data"):
+                    elif msg_type in ("execute_result", "display_data", "update_display_data"):
                         data = content.get("data") or {}
                         text = data.get("text/plain", "")
                         if isinstance(text, list):
@@ -216,7 +216,10 @@ class JupyterTools:
                         rich = sorted(key for key in data if key != "text/plain")
                         if rich:
                             text += "\n[Rich output omitted: " + ", ".join(rich) + "]"
-                        on_event({"type": msg_type, "text": text + "\n"})
+                        on_event({"type": msg_type, "text": text + "\n", "_mime": data,
+                                  "_display": (content.get("transient") or {}).get("display_id")})
+                    elif msg_type == "clear_output":
+                        on_event({"type": msg_type, "wait": content.get("wait", False)})
                     elif msg_type == "error":
                         on_event({"type": "error", "text": "\n".join(content.get("traceback") or []) or
                                   f"{content.get('ename', 'Error')}: {content.get('evalue', '')}"})

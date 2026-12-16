@@ -11,6 +11,23 @@ The suite checks MCP stdio, account isolation, OAuth refresh, session and job
 state, notebook Quick Save requests, competition attachment verification,
 accelerator fallback handling, and transfer integrity.
 
+## Dashboard
+
+Run these commands in `ui/` with Node.js and pnpm installed.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm exec playwright install chromium
+pnpm test
+```
+
+To use an existing Chrome browser, skip the Chromium install and set
+`CHROME_PATH` to the executable when running `pnpm test`. The test rebuilds
+the frontend and uses mocked API responses, including a log stream and a
+Bash echo. It checks pointer and keyboard resizing, stream retention,
+autoscroll, filters, focus restoration, reduced motion, mobile navigation,
+account actions, language persistence, GPU quota, and sanitized cell output.
+
 ## Live checks
 
 Use a dedicated Kaggle test notebook. The scripts allocate CPU sessions and

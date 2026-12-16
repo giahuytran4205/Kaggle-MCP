@@ -84,6 +84,7 @@ direction through an HTTPS storage relay. See the [transfer guide](docs/transfer
 | `kaggle_notebooks` and `kaggle_notebook_config` | Find, create, and configure notebooks |
 | `kaggle_open`, `kaggle_status`, `kaggle_quota`, and `kaggle_stop` | Manage sessions and check quota |
 | `kaggle_run` and `kaggle_job` | Execute code and follow logs, traces, or interruption |
+| `kaggle_shell` | Run a separate Bash command while a cell is busy |
 | `kaggle_files` and `kaggle_transfer` | Manage files and transfer large artifacts |
 | `kaggle_notebook` | Read and edit individual notebook cells |
 
@@ -99,3 +100,12 @@ The CLI also provides account, session, and Jupyter commands. Run
 - `docs/` contains installation, transfer, and [testing guidance](docs/testing.md).
 
 Licensed under [Apache 2.0](LICENSE).
+
+## Local dashboard
+
+Run `kaggle-dashboard` from the installed environment. Open a cached session
+or enter its numeric ID. Monitor kernels, inspect calls and cells across
+accounts, or open interactive Bash. For a one-off check during training use
+`kaggle_shell(session="<handle>", command="nvidia-smi")`.
+
+See [Dashboard and shell](docs/dashboard.md) for access, privacy, and limits.

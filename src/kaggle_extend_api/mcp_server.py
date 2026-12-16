@@ -7,7 +7,8 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from kaggle_extend_api.agent import error_detail
 from kaggle_extend_api.errors import LoginRequired
 from kaggle_extend_api.runtime import AccountRuntime
-from kaggle_extend_api import accounts
+from kaggle_extend_api import accounts, journal
+import inspect
 try:
     from mcp.server.mcpserver import MCPServer
 except ModuleNotFoundError as exc:
@@ -19,6 +20,7 @@ mcp = MCPServer("kaggle-extend-api", instructions=(
     "Use kaggle_accounts to list/login/use/logout accounts. OAuth refreshes automatically; "
     "access-token expiry needs no new consent. Missing/revoked refresh grants need login. "
     "Use kaggle_notebook_config to create notebooks or attach competitions. Use kaggle_open then kaggle_run. "
+    "Use kaggle_shell for independent Bash commands even while kaggle_run is busy. "
     "Use kaggle_transfer for large files. Every operation accepts account "
     "and/or session/job selectors. Handles embed account; explicit selectors never change identity. "
     "Read kaggle_job(id,action=logs,offset=cursor,wait=20) DURING execution. trace shows timestamps, "
@@ -32,10 +34,14 @@ runtime = AccountRuntime()
 
 def tool(*, read_only=False, destructive=False):
     def register(function):
+        signature = inspect.signature(function)
         @wraps(function)
         def call(*args, **kwargs):
+            event = journal.start(function.__name__, signature.bind_partial(*args, **kwargs).arguments, runtime)
             try:
-                return json.dumps(function(*args, **kwargs), ensure_ascii=False, separators=(",", ":"))
+                result = function(*args, **kwargs)
+                journal.finish(event, result)
+                return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             except Exception as exc:
                 detail = error_detail(exc)
                 if isinstance(exc, LoginRequired) and os.environ.get("KAGGLE_EXT_AUTO_LOGIN", "1") != "0" and function.__name__ != "kaggle_accounts":
@@ -46,6 +52,7 @@ def tool(*, read_only=False, destructive=False):
                                   "message": "Complete browser OAuth, poll kaggle_accounts(action='status'), then retry. No operation was automatically resubmitted."}
                     except Exception:
                         pass
+                journal.finish(event, detail, failed=True)
                 return CallToolResult(isError=True, content=[TextContent(type="text", text=json.dumps(detail, ensure_ascii=False, separators=(",", ":")))])
         return mcp.tool(structured_output=False, annotations=ToolAnnotations(
             readOnlyHint=read_only, destructiveHint=destructive, openWorldHint=True))(call)
@@ -118,6 +125,13 @@ def kaggle_open(slug: Optional[str] = None, session_id: Optional[int] = None, na
         slug, session_id=session_id, name=name, accelerator=accelerator, internet=internet,
         mode=mode, wait=wait, strict_accelerator=strict_accelerator, require_competitions=require_competitions,
     )
+
+
+@tool(destructive=True)
+def kaggle_shell(command: str, session: Optional[str] = None, job: Optional[str] = None,
+                 account: Optional[str] = None, timeout: int = 30) -> Dict[str, Any]:
+    """Run Bash in /kaggle/working even during training, e.g. nvidia-smi. Separate temporary kernel, same files and GPU. No persistent shell state. Timeout 1–300s, combined output capped at 64 KiB."""
+    return runtime.agent(account, session, job).shell(command, session=session, job=job, timeout=timeout)
 
 
 @tool(destructive=True)

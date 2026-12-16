@@ -16,3 +16,5 @@ kaggle_extend_api_web*.json
 kaggle_extend_api_sessions.json
 
 *.relay.json
+/ui/node_modules/
+/design-qa.md

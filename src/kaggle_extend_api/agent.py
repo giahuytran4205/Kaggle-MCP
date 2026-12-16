@@ -426,6 +426,13 @@ class KaggleAgent:
             raise error
         return report
 
+    def shell(self, command, *, session=None, job=None, timeout=30):
+        from .shell import run_shell
+        with self._lock:
+            entry = self._entry(session, job=job, ready=True)
+        return dict(run_shell(entry.tools, command, timeout), account=self.account,
+                    session=entry.handle, session_id=entry.value.session_id)
+
     def run(self, code, *, session=None, job=None, name=None, timeout=300, wait=2):
         if not isinstance(code, str) or not code.strip():
             raise ValueError("code must be nonempty")
@@ -433,8 +440,13 @@ class KaggleAgent:
         with self._lock:
             entry = self._entry(session, job=job, ready=True, idle=True)
             def execute(task):
+                from . import journal
+                if journal.enabled():
+                    task.cell = journal.Cell(code)
                 def on_event(event):
-                    self._event(task, event)
+                    if getattr(task, "cell", None):
+                        task.cell.append(event)
+                    self._event(task, {k: v for k, v in event.items() if not k.startswith("_")})
                 reply = entry.tools.execute(code, timeout=timeout, on_event=on_event)
                 if (reply.get("error") or {}).get("ename") == "KernelTimeout" and entry.state != "stopped":
                     entry.state = "uncertain"
@@ -487,6 +499,10 @@ class KaggleAgent:
             task.events.append({"time": _now(), **metadata})
             task.events = task.events[-256:]
             task.changed.notify_all()
+            from . import journal
+            journal.progress(task, self._sessions[task.session], self.account)
+            if task.done.is_set() and hasattr(task, "cell"):
+                del task.cell
 
     def job(self, id=None, *, action="logs", session=None, wait=2, offset=0, max_chars=6000, limit=50):
         _number(wait, 0, 20, "wait")

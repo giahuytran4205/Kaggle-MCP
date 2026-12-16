@@ -1,0 +1,206 @@
+/* Animate mounts and explicit interaction changes. No timers on live logs or text input. */
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes reveal {
+  from {
+    opacity: 0;
+    translate: 0 6px;
+  }
+}
+@keyframes confirm {
+  from {
+    opacity: 0;
+    scale: 0.78;
+  }
+}
+@keyframes swap-theme {
+  from {
+    opacity: 0;
+    rotate: -45deg;
+    scale: 0.8;
+  }
+}
+.workspace-wrap > .mantine-Group-root:first-child,
+.account-action,
+.mantine-Alert-root {
+  animation: reveal var(--reveal) var(--ease);
+}
+.kernel,
+.notebook-cell,
+.status-badge,
+.console-pane,
+.term-host,
+.events-table tbody tr,
+[cmdk-empty],
+.quota-summary {
+  animation: appear var(--reveal) var(--ease);
+}
+.history[data-searching="true"] :is(tr, .notebook-cell, .status-badge) {
+  animation: none;
+}
+.mantine-Tabs-tab {
+  position: relative;
+}
+.mantine-Tabs-tabLabel {
+  position: static;
+}
+.tab-indicator {
+  position: absolute;
+  inset: auto 0 -2px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--focus);
+  pointer-events: none;
+}
+.language-switch {
+  position: relative;
+  isolation: isolate;
+}
+.language-switch::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 3px auto 3px 3px;
+  width: calc(50% - 4px);
+  background: var(--sheet);
+  border: 1px solid var(--hover);
+  border-radius: 8px;
+  box-shadow: 0 1px 3px #0000000d;
+  transition: transform var(--reveal) var(--ease);
+}
+.language-switch[data-language="vi"]::before {
+  transform: translateX(calc(100% + 2px));
+}
+.theme-icon {
+  display: flex;
+  animation: swap-theme var(--layout) var(--ease);
+}
+body,
+.kernel,
+.kernel .mantine-ThemeIcon-root,
+.events-table,
+.notebook-cell,
+.cell-input,
+.mantine-Modal-content,
+.mantine-Modal-header,
+.mantine-Drawer-content,
+.mantine-Drawer-header {
+  transition:
+    background-color var(--reveal) var(--ease),
+    color var(--reveal) var(--ease),
+    border-color var(--reveal) var(--ease);
+}
+.rail {
+  transition-property: width, transform, background-color, border-color;
+}
+.pin-session.mantine-ActionIcon-root,
+[cmdk-item],
+.events-table tr,
+.mantine-Input-input,
+.mantine-Pagination-control {
+  transition:
+    opacity var(--feedback),
+    background-color var(--feedback),
+    color var(--feedback),
+    border-color var(--feedback);
+}
+.pin-session svg,
+.copy-check,
+.sidebar .profile .mantine-NavLink-section:first-child svg {
+  animation: confirm var(--feedback) var(--ease);
+}
+.rail-action svg,
+.mantine-ActionIcon-root:not(.sidebar-toggle) svg,
+.mantine-Button-section svg,
+.events-table td:last-child svg {
+  transition:
+    scale var(--feedback) var(--ease),
+    translate var(--feedback) var(--ease),
+    rotate var(--reveal) var(--ease);
+}
+/* The two states share the same outline and divider stroke. */
+.sidebar-toggle .sidebar-icon-divider {
+  transform-origin: 9px 12px;
+  transform: translateX(0) scaleY(1);
+  transition: transform var(--layout) var(--ease);
+}
+.sidebar-toggle[aria-expanded="false"] .sidebar-icon-divider {
+  transform: translateX(-2px) scaleY(0.55);
+}
+.sidebar-toggle .sidebar-icon {
+  transition: scale var(--feedback) var(--ease);
+}
+.sidebar-toggle:active {
+  transform: none;
+}
+.sidebar-toggle:active .sidebar-icon {
+  scale: 0.94;
+}
+@media (hover: hover) {
+  .rail-action:hover svg,
+  .mantine-ActionIcon-root:not(.sidebar-toggle):hover svg {
+    scale: 1.08;
+  }
+  .events-table tbody tr:hover td:last-child svg,
+  .recent-title button:hover svg {
+    translate: 2px 0;
+  }
+}
+.rail-action:active svg,
+.mantine-ActionIcon-root:not(.sidebar-toggle):active svg,
+.mantine-Button-root:active svg {
+  scale: 0.92;
+}
+.output-header [aria-expanded="false"] svg {
+  rotate: -90deg;
+}
+.quota .mantine-RingProgress-curve {
+  transition-timing-function: var(--ease);
+}
+/* Keep panel elements mounted. Only the slot participates in show/hide.
+   Resizing is synchronous, including pointer drags and xterm fitting. */
+.console-slot {
+  transition:
+    translate var(--reveal) var(--ease),
+    opacity var(--reveal) var(--ease),
+    display var(--reveal) allow-discrete;
+}
+.console-slot[hidden] {
+  translate: 0 18px;
+  opacity: 0;
+  pointer-events: none;
+}
+@starting-style {
+  .console-slot:not([hidden]) {
+    translate: 0 18px;
+    opacity: 0;
+  }
+  .quota-track > div {
+    translate: -100% 0;
+  }
+}
+.quota-track > div {
+  transition:
+    transform var(--layout) var(--ease),
+    translate var(--layout) var(--ease);
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+/* A switch still gives local state feedback when it disables page animation.
+   The OS preference also disables this short transition. */
+html[data-reduce-motion="true"]
+  *:not(.motion-preference :is(.mantine-Switch-track, .mantine-Switch-thumb)),
+html[data-reduce-motion="true"] *::before,
+html[data-reduce-motion="true"] *::after {
+  animation: none !important;
+  transition: none !important;
+}
