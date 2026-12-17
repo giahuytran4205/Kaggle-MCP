@@ -133,6 +133,11 @@ function Root() {
     unlock(launchKey);
   }, [unlock]);
 
+  const toggleTheme = useCallback(() => setDark((v) => !v), []);
+  const preferences = useMemo(
+    () => ({ reduced, setReduced, systemReduced }),
+    [reduced, setReduced, systemReduced],
+  );
   const appearance = dark ? "dark" : "light";
   useEffect(() => {
     localStorage.appearance = appearance;
@@ -151,9 +156,9 @@ function Root() {
           <Dashboard
             data={data}
             request={request}
-            preferences={{ reduced, setReduced, systemReduced }}
+            preferences={preferences}
             dark={dark}
-            toggleTheme={() => setDark((v) => !v)}
+            toggleTheme={toggleTheme}
           />
         ) : (
           <Center mih="100dvh" p="md">
@@ -214,7 +219,7 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
 
   const message = toast;
   const [confirmation, setConfirmation] = useState(null);
-  const modal = { confirm: setConfirmation };
+  const modal = useMemo(() => ({ confirm: setConfirmation }), []);
   const lg = useMediaQuery("(min-width: 60em)", undefined, {
     getInitialValueInEffect: false,
   });
@@ -259,56 +264,96 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
   );
   const events = feed.data ?? [];
 
-  const profile = profiles.find((entry) => entry.account === scope.account);
-  const selectedProfile =
-    profile ??
-    profiles.find((entry) => entry.account === rememberedAccount) ??
-    profiles.find((entry) => entry.account === active) ??
-    profiles[0];
-  const session = profile?.sessions.find((entry) => entry.id === scope.id);
+  const profile = useMemo(
+    () => profiles.find((entry) => entry.account === scope.account),
+    [profiles, scope.account],
+  );
+  const selectedProfile = useMemo(
+    () =>
+      profile ??
+      profiles.find((entry) => entry.account === rememberedAccount) ??
+      profiles.find((entry) => entry.account === active) ??
+      profiles[0],
+    [profile, profiles, rememberedAccount, active],
+  );
+  const session = useMemo(
+    () => profile?.sessions.find((entry) => entry.id === scope.id),
+    [profile, scope.id],
+  );
   const title = scope.id
     ? (session?.slug.split("/").at(-1) ?? "Session #" + scope.id)
     : profile?.display_name || scope.account || t("All activity");
-  const handles = new Set(
-    events
-      .filter(
-        (event) =>
-          event.account === scope.account && event.session_id === scope.id,
-      )
-      .map((event) => event.session)
-      .filter(Boolean),
-  );
-  const scopedEvents = events.filter(
-    (event) =>
-      (!scope.account || event.account === scope.account) &&
-      (!scope.id ||
-        event.session_id === scope.id ||
-        handles.has(event.session)),
+  const scopedEvents = useMemo(() => {
+    const handles = new Set(
+      events
+        .filter(
+          (event) =>
+            event.account === scope.account && event.session_id === scope.id,
+        )
+        .map((event) => event.session)
+        .filter(Boolean),
+    );
+    return events.filter(
+      (event) =>
+        (!scope.account || event.account === scope.account) &&
+        (!scope.id ||
+          event.session_id === scope.id ||
+          handles.has(event.session)),
+    );
+  }, [events, scope.account, scope.id]);
+
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const shellRunningRef = useRef(shellRunning);
+  shellRunningRef.current = shellRunning;
+
+  const choose = useCallback(
+    (account, id) => {
+      const current = scopeRef.current;
+      if (account === current.account && id === current.id) return;
+      const select = () => {
+        if (account) {
+          setRememberedAccount(account);
+          localStorage.sidebarAccount = account;
+        }
+        setScope({ account, id });
+        setTab(id ? "overview" : "events");
+        setDetail(null);
+        setShellRunning(false);
+        localStorage.lastScope = JSON.stringify([account, id]);
+      };
+      if (shellRunningRef.current) {
+        modal.confirm({
+          title: t("Switch sessions?"),
+          content: t("The current Bash terminal will close."),
+          okText: t("Switch session"),
+          cancelText: t("Stay"),
+          onOk: select,
+        });
+      } else select();
+    },
+    [modal, t],
   );
 
-  function choose(account, id) {
-    if (account === scope.account && id === scope.id) return;
-    const select = () => {
-      if (account) {
-        setRememberedAccount(account);
-        localStorage.sidebarAccount = account;
+  const toggleRailRef = useRef(null);
+  const toggleRail = useCallback(() => {
+    if (!lg) {
+      setMobileRail((v) => !v);
+    } else {
+      if (
+        !collapsed &&
+        document.activeElement.closest(".account-group, .sidebar-resize")
+      ) {
+        toggleRef.current?.focus({ preventScroll: true });
       }
-      setScope({ account, id });
-      setTab(id ? "overview" : "events");
-      setDetail(null);
-      setShellRunning(false);
-      localStorage.lastScope = JSON.stringify([account, id]);
-    };
-    if (shellRunning) {
-      modal.confirm({
-        title: t("Switch sessions?"),
-        content: t("The current Bash terminal will close."),
-        okText: t("Switch session"),
-        cancelText: t("Stay"),
-        onOk: select,
+      setCollapsed((v) => {
+        const next = !v;
+        localStorage.sidebar = next ? "compact" : "open";
+        return next;
       });
-    } else select();
-  }
+    }
+  }, [lg, collapsed]);
+  toggleRailRef.current = toggleRail;
 
   useHotkeys(
     [
@@ -321,7 +366,7 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
           )
             return;
           event.preventDefault();
-          toggleRail();
+          toggleRailRef.current();
         },
         { preventDefault: false },
       ],
@@ -342,21 +387,7 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
     document.title = title + " · Kaggle MCP";
   }, [title]);
 
-  function toggleRail() {
-    if (!lg) {
-      setMobileRail(!mobileRail);
-    } else {
-      if (
-        !collapsed &&
-        document.activeElement.closest(".account-group, .sidebar-resize")
-      ) {
-        toggleRef.current?.focus({ preventScroll: true });
-      }
-      setCollapsed(!collapsed);
-      localStorage.sidebar = collapsed ? "open" : "compact";
-    }
-  }
-  async function refresh() {
+  const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
       const updated = await request("accounts");
@@ -367,40 +398,70 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
     } finally {
       setRefreshing(false);
     }
-  }
+  }, [request, message, t]);
 
-  const navigation = {
-    request,
-    manage: () => {
-      setMobileRail(false);
-      setEditingAccount(null);
-      setDialog("accounts");
-    },
-    editAccount: (account) => {
-      setMobileRail(false);
-      setEditingAccount(account);
-      setDialog("accounts");
-    },
-    settings: () => {
-      setMobileRail(false);
-      setDialog("settings");
-    },
-    toggle: toggleRail,
-    toggleRef,
-    connect: () => setAttach(true),
-    selectedProfile,
-    quotaAccount: selectedProfile?.account,
-    profiles,
-    scope,
-    choose,
-    refresh,
-    loading: refreshing,
-    search: () => {
-      setMobileRail(false);
-      setSearch(true);
-    },
-    onSelected: () => setMobileRail(false),
-  };
+  const openSearch = useCallback(() => setSearch(true), []);
+  const closeSearch = useCallback(() => setSearch(false), []);
+  const openAttach = useCallback(() => setAttach(true), []);
+  const closeAttach = useCallback(() => setAttach(false), []);
+  const closeDetail = useCallback(() => setDetail(null), []);
+  const closeDialog = useCallback(() => setDialog(null), []);
+  const closeMobileRail = useCallback(() => setMobileRail(false), []);
+  const openManage = useCallback(() => {
+    setMobileRail(false);
+    setEditingAccount(null);
+    setDialog("accounts");
+  }, []);
+  const openEditAccount = useCallback((account) => {
+    setMobileRail(false);
+    setEditingAccount(account);
+    setDialog("accounts");
+  }, []);
+  const openSettings = useCallback(() => {
+    setMobileRail(false);
+    setDialog("settings");
+  }, []);
+  const sidebarSearch = useCallback(() => {
+    setMobileRail(false);
+    setSearch(true);
+  }, []);
+
+  const navigation = useMemo(
+    () => ({
+      request,
+      manage: openManage,
+      editAccount: openEditAccount,
+      settings: openSettings,
+      toggle: toggleRail,
+      toggleRef,
+      connect: openAttach,
+      selectedProfile,
+      quotaAccount: selectedProfile?.account,
+      profiles,
+      scope,
+      choose,
+      refresh,
+      loading: refreshing,
+      search: sidebarSearch,
+      onSelected: closeMobileRail,
+    }),
+    [
+      request,
+      openManage,
+      openEditAccount,
+      openSettings,
+      toggleRail,
+      openAttach,
+      selectedProfile,
+      profiles,
+      scope,
+      choose,
+      refresh,
+      refreshing,
+      sidebarSearch,
+      closeMobileRail,
+    ],
+  );
   return (
     <AppShell
       navbar={{
@@ -451,11 +512,24 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
             <UnstyledButton c="dimmed" fz="sm" onClick={() => choose("", 0)}>
               {t("Workspace")}
             </UnstyledButton>
-            <Text size="sm" fw={550} truncate>
+            <Text
+              key={scope.account || "all"}
+              className="crumb-label"
+              size="sm"
+              fw={550}
+              truncate
+            >
               {profile?.display_name || scope.account || t("All accounts")}
             </Text>
           </Breadcrumbs>
-          <Text size="sm" fw={550} truncate hiddenFrom="sm">
+          <Text
+            key={scope.account || "all-sm"}
+            className="crumb-label"
+            size="sm"
+            fw={550}
+            truncate
+            hiddenFrom="sm"
+          >
             {profile?.display_name || scope.account || "Kaggle MCP"}
           </Text>
           <Group ml="auto" gap={6} wrap="nowrap">
@@ -467,7 +541,9 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
               className="online-state"
               data-failed={feed.failed}
             >
-              {feed.failed ? t("Disconnected") : t("Online")}
+              <span key={String(feed.failed)} className="status-text">
+                {feed.failed ? t("Disconnected") : t("Online")}
+              </span>
             </Group>
             {!lg && (
               <IconButton
@@ -497,7 +573,7 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
           </Group>
         </Group>
         {feed.failed && (
-          <Alert color="red">
+          <Alert color="red" radius={0} className="feed-alert">
             {t("Could not refresh activity.")}{" "}
             <Button size="compact-sm" onClick={feed.reload}>
               {t("Retry")}
@@ -520,25 +596,25 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
           modal={modal}
           shellRunning={shellRunning}
           onShell={setShellRunning}
-          search={() => setSearch(true)}
+          search={openSearch}
         />
       </AppShell.Main>
       <SearchDialog
         open={search}
-        close={() => setSearch(false)}
+        close={closeSearch}
         profiles={profiles}
         choose={choose}
       />
       <Settings
         opened={dialog === "settings"}
-        onClose={() => setDialog(null)}
+        onClose={closeDialog}
         dark={dark}
         toggleTheme={toggleTheme}
         {...preferences}
       />
       <AccountsDialog
         opened={dialog === "accounts"}
-        onClose={() => setDialog(null)}
+        onClose={closeDialog}
         profiles={profiles}
         active={active}
         editing={editingAccount}
@@ -547,7 +623,7 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
       />
       <AttachDialog
         open={attach}
-        close={() => setAttach(false)}
+        close={closeAttach}
         profiles={profiles}
         scope={scope}
         choose={choose}
@@ -556,7 +632,7 @@ function Dashboard({ data, request, dark, toggleTheme, preferences }) {
         id={detail}
         events={events}
         request={request}
-        close={() => setDetail(null)}
+        close={closeDetail}
         choose={choose}
         scope={scope}
       />

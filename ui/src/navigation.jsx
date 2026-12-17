@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import { readPreference } from "./client";
 import { motion } from "motion/react";
 import { Quota } from "./quota";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Group,
@@ -152,7 +152,11 @@ function RailAction({ label, icon: Icon, onClick, compact, active, hint }) {
   );
 }
 
-function ProfileSessions({ profile, scope, select }) {
+const ProfileSessions = memo(function ProfileSessions({
+  profile,
+  scope,
+  select,
+}) {
   const { t } = useTranslation();
 
   const { account, sessions } = profile;
@@ -169,18 +173,30 @@ function ProfileSessions({ profile, scope, select }) {
     localStorage.setItem(pinKey, JSON.stringify(next));
     setPinned(next);
   }
-  const order = new Map(pinned.map((id, i) => [id, i]));
-  const sorted = pinned.length
-    ? [...sessions].sort(
-        (a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity),
-      )
-    : sessions;
-  const visible = sorted.filter(
-    (s, i) =>
-      all ||
-      i < 4 ||
-      order.has(s.id) ||
-      (scope.account === account && scope.id === s.id),
+  const order = useMemo(
+    () => new Map(pinned.map((id, i) => [id, i])),
+    [pinned],
+  );
+  const sorted = useMemo(
+    () =>
+      pinned.length
+        ? [...sessions].sort(
+            (a, b) =>
+              (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity),
+          )
+        : sessions,
+    [sessions, pinned.length, order],
+  );
+  const visible = useMemo(
+    () =>
+      sorted.filter(
+        (s, i) =>
+          all ||
+          i < 4 ||
+          order.has(s.id) ||
+          (scope.account === account && scope.id === s.id),
+      ),
+    [sorted, all, order, scope.account, scope.id, account],
   );
   return (
     <Stack className="session-tree" gap={2}>
@@ -244,9 +260,9 @@ function ProfileSessions({ profile, scope, select }) {
       )}
     </Stack>
   );
-}
+});
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   profiles,
   scope,
   choose,
@@ -443,9 +459,14 @@ export function Sidebar({
       </div>
     </div>
   );
-}
+});
 
-export function SearchDialog({ open, close, profiles, choose }) {
+export const SearchDialog = memo(function SearchDialog({
+  open,
+  close,
+  profiles,
+  choose,
+}) {
   const { t } = useTranslation();
 
   const sessions = useMemo(
@@ -521,8 +542,14 @@ export function SearchDialog({ open, close, profiles, choose }) {
       </Command>
     </Modal>
   );
-}
-export function AttachDialog({ open, close, profiles, scope, choose }) {
+});
+export const AttachDialog = memo(function AttachDialog({
+  open,
+  close,
+  profiles,
+  scope,
+  choose,
+}) {
   const { t } = useTranslation();
 
   const initial =
@@ -575,4 +602,4 @@ export function AttachDialog({ open, close, profiles, scope, choose }) {
       </form>
     </Modal>
   );
-}
+});

@@ -1,4 +1,6 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
+import { useRowChanges } from "./motion";
 import {
   Alert,
   Button,
@@ -13,10 +15,24 @@ import {
 import { Cable, Clock3, Cpu, Radio, RefreshCw } from "lucide-react";
 import { CopyButton, IconButton, State, fullTime, shortTime } from "./shared";
 
-export function Kernels({ kernels, watch, active, restore }) {
+const getKernelId = (entry) => entry.id;
+const getKernelState = (entry) => entry.execution_state;
+
+export const Kernels = memo(function Kernels({
+  kernels,
+  watch,
+  active,
+  restore,
+}) {
   const { t } = useTranslation();
 
   const entries = kernels.data ?? [];
+  const { fresh, changed } = useRowChanges(
+    entries,
+    getKernelId,
+    getKernelState,
+    kernels.loading,
+  );
   return (
     <section aria-label="Kernel">
       <Group gap={6} mb={6}>
@@ -72,6 +88,8 @@ export function Kernels({ kernels, watch, active, restore }) {
               component="article"
               className="kernel"
               key={entry.id}
+              data-fresh={fresh.has(entry.id) ? "true" : undefined}
+              data-state-change={changed.get(entry.id)?.state}
               withBorder
               radius="lg"
               p="sm"
@@ -138,4 +156,4 @@ export function Kernels({ kernels, watch, active, restore }) {
       </Stack>
     </section>
   );
-}
+});

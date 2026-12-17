@@ -1,7 +1,15 @@
 import { useTranslation } from "react-i18next";
 import i18n from "./i18n";
 import { Notebook } from "./notebook";
-import { useEffect, useMemo, useState } from "react";
+import {
+  memo,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useListFlip, useRowChanges } from "./motion";
 import {
   Accordion,
   Alert,
@@ -24,11 +32,15 @@ import { ArrowRight, ChevronRight, Search } from "lucide-react";
 import { CopyButton, Operation, State, fullTime, shortTime } from "./shared";
 
 const pageSize = 15;
-export function EventTable({
+const getEventId = (event) => event.id;
+const getEventState = (event) => event.state;
+
+export const EventTable = memo(function EventTable({
   events,
   loading,
   open,
   scope,
+  searching = false,
   empty = i18n.t("No MCP activity yet"),
 }) {
   const { t } = useTranslation();
@@ -36,8 +48,26 @@ export function EventTable({
   const [page, setPage] = useState(1);
   const total = Math.ceil(events.length / pageSize);
   const index = Math.max(1, Math.min(page, total));
+  const prevPageRef = useRef(index);
+  const pageChanged = prevPageRef.current !== index;
+  useEffect(() => {
+    prevPageRef.current = index;
+  }, [index]);
+  const tbodyRef = useRef(null);
   const showSession = scope && !scope.id;
   const visible = events.slice((index - 1) * pageSize, index * pageSize);
+  const { fresh, changed } = useRowChanges(
+    events,
+    getEventId,
+    getEventState,
+    loading,
+  );
+  useListFlip(
+    tbodyRef,
+    visible.map((e) => e.id).join(","),
+    searching || pageChanged,
+  );
+  const today = new Date().toDateString();
   if (loading && !events.length)
     return (
       <Skeleton height={120} role="status" aria-label={t("Loading activity")} />
@@ -75,10 +105,10 @@ export function EventTable({
             </Table.Th>
           </Table.Tr>
         </Table.Thead>
-        <Table.Tbody>
+        <Table.Tbody ref={tbodyRef}>
           {visible.map((event) => {
             const date = new Date(event.time * 1000);
-            const sameDay = date.toDateString() === new Date().toDateString();
+            const sameDay = date.toDateString() === today;
             const timestamp = (
               <time title={fullTime(date)} dateTime={date.toISOString()}>
                 {sameDay ? shortTime(date) : fullTime(date)}
@@ -91,6 +121,9 @@ export function EventTable({
               <Table.Tr
                 key={event.id}
                 data-row-key={event.id}
+                data-flip-key={event.id}
+                data-fresh={fresh.has(event.id) ? "true" : undefined}
+                data-state-change={changed.get(event.id)?.state}
                 onClick={() => open(event.id)}
               >
                 <Table.Td>
@@ -123,9 +156,13 @@ export function EventTable({
                   <State value={event.state} />
                 </Table.Td>
                 <Table.Td visibleFrom="sm" c="dimmed">
-                  {event.duration == null
-                    ? "—"
-                    : event.duration.toFixed(2) + " s"}
+                  {event.duration == null ? (
+                    "—"
+                  ) : (
+                    <span className="value-reveal">
+                      {event.duration.toFixed(2) + " s"}
+                    </span>
+                  )}
                 </Table.Td>
                 <Table.Td visibleFrom="xs" c="dimmed">
                   {timestamp}
@@ -155,7 +192,7 @@ export function EventTable({
       )}
     </Paper>
   );
-}
+});
 const filters = (t) => [
   { label: t("All"), value: "all" },
   { label: t("Running"), value: "running" },
@@ -163,7 +200,7 @@ const filters = (t) => [
   { label: t("Error"), value: "error" },
 ];
 
-export function History({
+export const History = memo(function History({
   cellRecords,
   events,
   loading,
@@ -177,24 +214,29 @@ export function History({
   const { t } = useTranslation();
 
   const { query = "", filter = "all" } = search ?? {};
-  const jobs = new Set(
-    events.filter((e) => e.tool === "job.run").map((e) => e.job),
-  );
-  const q = query.trim().toLowerCase();
-  const matches = events.filter(
-    (e) =>
-      (!cells ||
-        e.tool === "job.run" ||
-        (e.tool === "kaggle_notebook" && e.has_code) ||
-        (e.tool === "kaggle_run" && !jobs.has(e.job))) &&
-      (filter === "all" || e.state === filter) &&
-      [e.tool, e.account, e.session_id, e.session, e.job, e.slug]
-        .join(" ")
-        .toLowerCase()
-        .includes(q),
-  );
+  const deferredQuery = useDeferredValue(query);
+  const q = deferredQuery.trim().toLowerCase();
+  const searching = Boolean(query.trim());
+  const filterOptions = useMemo(() => filters(t), [t]);
+  const matches = useMemo(() => {
+    const jobs = new Set(
+      events.filter((e) => e.tool === "job.run").map((e) => e.job),
+    );
+    return events.filter(
+      (e) =>
+        (!cells ||
+          e.tool === "job.run" ||
+          (e.tool === "kaggle_notebook" && e.has_code) ||
+          (e.tool === "kaggle_run" && !jobs.has(e.job))) &&
+        (filter === "all" || e.state === filter) &&
+        [e.tool, e.account, e.session_id, e.session, e.job, e.slug]
+          .join(" ")
+          .toLowerCase()
+          .includes(q),
+    );
+  }, [events, cells, filter, q]);
   return (
-    <section className="history" data-searching={!!q}>
+    <section className="history" data-searching={searching}>
       <Group mb="sm" gap="xs">
         <TextInput
           type="search"
@@ -206,7 +248,7 @@ export function History({
           w={{ base: "100%", sm: 274 }}
         />
         <SegmentedControl
-          data={filters(t)}
+          data={filterOptions}
           value={filter}
           aria-label={t("Filter by status")}
           onChange={(value) => changeSearch({ query, filter: value })}
@@ -224,6 +266,7 @@ export function History({
           all={events}
           request={request}
           open={open}
+          searching={searching}
         />
       ) : (
         <EventTable
@@ -232,6 +275,7 @@ export function History({
           events={matches}
           loading={loading}
           open={open}
+          searching={searching}
           empty={
             q || filter !== "all" ? (
               <>
@@ -250,7 +294,7 @@ export function History({
       )}
     </section>
   );
-}
+});
 
 function CodeBlock({ title, value }) {
   const { t } = useTranslation();
@@ -275,10 +319,17 @@ function CodeBlock({ title, value }) {
     </section>
   );
 }
-export function ActivityDetail({ id, events, request, close, choose, scope }) {
+export const ActivityDetail = memo(function ActivityDetail({
+  id,
+  events,
+  request,
+  close,
+  choose,
+  scope,
+}) {
   const { t } = useTranslation();
 
-  const summary = events.find((event) => event.id === id);
+  const summary = id ? events.find((event) => event.id === id) : null;
   const counterpart =
     summary?.tool === "kaggle_run"
       ? "job.run"
@@ -286,14 +337,14 @@ export function ActivityDetail({ id, events, request, close, choose, scope }) {
         ? "kaggle_run"
         : null;
   const related =
-    counterpart && summary.job
+    id && counterpart && summary.job
       ? events.find(
           (event) => event.job === summary.job && event.tool === counterpart,
         )
       : null;
   // The journal updates the summary while a job emits new output.
   const relatedId = related?.id;
-  const revision = JSON.stringify([summary, related]);
+  const revision = id ? JSON.stringify([summary, related]) : "";
   const [payload, setPayload] = useState(null);
   const [error, setError] = useState(null);
   const [retry, setRetry] = useState(0);
@@ -444,4 +495,4 @@ export function ActivityDetail({ id, events, request, close, choose, scope }) {
       )}
     </Drawer>
   );
-}
+});

@@ -1,5 +1,7 @@
+import { memo, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import i18n from "./i18n";
+import { easing, isMotionReduced, timing } from "./motion";
 import {
   ActionIcon,
   Badge,
@@ -44,8 +46,27 @@ const states = {
   failed: ["red", "Disconnected", CircleAlert],
   dead: ["red", "Stopped", CircleAlert],
 };
-export function State({ value, dark = false }) {
+export const State = memo(function State({ value, dark = false }) {
   const { t } = useTranslation();
+  const badgeRef = useRef(null);
+  const prevRef = useRef(value);
+
+  useLayoutEffect(() => {
+    if (prevRef.current !== value) {
+      prevRef.current = value;
+      const el = badgeRef.current;
+      if (el && !isMotionReduced() && typeof el.animate === "function") {
+        el.animate(
+          [
+            { transform: "scale(0.94)" },
+            { transform: "scale(1.04)", offset: 0.5 },
+            { transform: "scale(1)" },
+          ],
+          { duration: timing.layout, easing },
+        );
+      }
+    }
+  }, [value]);
 
   const [color, label, Icon] = states[value] ?? [
     "gray",
@@ -54,6 +75,7 @@ export function State({ value, dark = false }) {
   ];
   return (
     <Badge
+      ref={badgeRef}
       variant="light"
       color={color}
       c={dark ? color + ".3" : undefined}
@@ -61,20 +83,23 @@ export function State({ value, dark = false }) {
       fw={550}
       size="lg"
       radius="sm"
-      key={value}
       className="status-badge"
       data-state={value}
       title={value}
       leftSection={
-        Icon ? <Icon size={13} /> : <Loader size={12} color={color} />
+        <span className="status-badge-icon" key={value}>
+          {Icon ? <Icon size={13} /> : <Loader size={12} color={color} />}
+        </span>
       }
     >
-      {states[value] ? t(label) : label}
+      <span className="status-badge-label" key={value}>
+        {states[value] ? t(label) : label}
+      </span>
     </Badge>
   );
-}
+});
 
-export function IconButton({
+export const IconButton = memo(function IconButton({
   label,
   icon,
   tooltip = label,
@@ -88,8 +113,11 @@ export function IconButton({
       </ActionIcon>
     </Tooltip>
   );
-}
-export function CopyButton({ value, label = i18n.t("Copy") }) {
+});
+export const CopyButton = memo(function CopyButton({
+  value,
+  label = i18n.t("Copy"),
+}) {
   const { t } = useTranslation();
 
   const clipboard = useClipboard({ timeout: 1500 });
@@ -113,7 +141,7 @@ export function CopyButton({ value, label = i18n.t("Copy") }) {
       onClick={() => clipboard.copy(String(value))}
     />
   );
-}
+});
 const formats = Object.fromEntries(
   ["en", "vi"].map((lang) => [
     lang,
@@ -150,7 +178,7 @@ const operations = {
   kaggle_quota: Gauge,
   kaggle_status: Archive,
 };
-export function Operation({ tool }) {
+export const Operation = memo(function Operation({ tool }) {
   const Icon = operations[tool] ?? Wrench;
   return (
     <Group component="span" gap="xs" wrap="nowrap">
@@ -167,4 +195,4 @@ export function Operation({ tool }) {
       </Text>
     </Group>
   );
-}
+});

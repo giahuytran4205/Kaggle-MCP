@@ -33,6 +33,7 @@ async function test(browser) {
     job: "job-1",
     pid: 100,
   }));
+  let liveEvent = null;
   await page.route("**/*", async (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -136,12 +137,14 @@ async function test(browser) {
       case "events":
         json = args.id
           ? {
-              ...events.find((e) => e.id === args.id),
+              ...(events.find((e) => e.id === args.id) ?? liveEvent),
               ...(args.id === "e0"
                 ? { args: { code: "print('hello')" } }
                 : { result: { output: "output-here" } }),
             }
-          : events;
+          : liveEvent
+            ? [liveEvent, ...events]
+            : events;
         break;
       case "terminal":
       case "watch":
@@ -708,6 +711,64 @@ async function test(browser) {
   await page.waitForFunction(
     () => document.documentElement.dataset.mantineColorScheme === "dark",
   );
+  await page.setViewportSize({ width: 1600, height: 900 });
+  const layoutMetrics = await page.evaluate(() => {
+    const content = document
+      .querySelector(".workspace-content")
+      .getBoundingClientRect();
+    const topbar = document.querySelector(".topbar").getBoundingClientRect();
+    const wrap = document
+      .querySelector(".workspace-wrap")
+      .getBoundingClientRect();
+    return {
+      contentWidth: content.width,
+      contentLeft: content.left,
+      topbarWidth: topbar.width,
+      topbarLeft: topbar.left,
+      wrapWidth: wrap.width,
+      overflow:
+        document.documentElement.scrollWidth >
+        document.documentElement.clientWidth,
+    };
+  });
+  assert.ok(
+    Math.abs(layoutMetrics.topbarWidth - layoutMetrics.contentWidth) < 1,
+  );
+  assert.ok(
+    Math.abs(layoutMetrics.topbarLeft - layoutMetrics.contentLeft) < 1,
+  );
+  assert.ok(layoutMetrics.wrapWidth > 1200);
+  assert.equal(layoutMetrics.overflow, false);
+
+  await page.getByRole("tab", { name: "Tổng quan" }).click();
+  liveEvent = {
+    id: "e-live",
+    account: "lab",
+    time: 1700000010,
+    session_id: 34,
+    tool: "kaggle_files",
+    state: "running",
+    pid: 101,
+  };
+  const liveRow = page.locator('tr[data-row-key="e-live"]');
+  await liveRow.waitFor({ timeout: 5000 });
+  assert.equal(await liveRow.getAttribute("data-fresh"), "true");
+  await liveRow.locator('.status-badge[data-state="running"]').waitFor();
+
+  liveEvent = { ...liveEvent, state: "done", duration: 0.42 };
+  await page
+    .locator('tr[data-row-key="e-live"][data-state-change="done"]')
+    .waitFor({ timeout: 5000 });
+  await liveRow.locator('.status-badge[data-state="done"]').waitFor();
+  assert.notEqual(
+    await liveRow
+      .locator("td")
+      .first()
+      .evaluate((el) => getComputedStyle(el).animationName),
+    "none",
+  );
+  liveEvent = null;
+
   await page.setViewportSize({ width: 375, height: 740 });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.getByRole("tab", { name: "Hoạt động" }).click();
@@ -715,6 +776,12 @@ async function test(browser) {
   await mobileEvent.locator("time:visible").waitFor();
   await mobileEvent.locator("td:last-child svg").waitFor();
   assert.equal(await mobileEvent.locator("time:visible").count(), 1);
+  assert.equal(
+    await mobileEvent
+      .locator(".status-badge-label")
+      .evaluate((el) => getComputedStyle(el).animationName),
+    "none",
+  );
   await page.keyboard.press("Control+k");
   await page.getByRole("combobox", { name: "Tìm session" }).fill("12");
   await page.getByRole("combobox", { name: "Tìm session" }).press("Enter");

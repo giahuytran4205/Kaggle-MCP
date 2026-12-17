@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { useCallback } from "react";
+import { memo, useCallback } from "react";
 import {
   Group,
   Popover,
@@ -28,7 +28,7 @@ function clock(value) {
   return Math.floor(n / 60) + "h " + String(n % 60).padStart(2, "0") + "m";
 }
 
-export function Quota({ account, request, compact }) {
+export const Quota = memo(function Quota({ account, request, compact }) {
   const { t, i18n } = useTranslation();
 
   const quota = usePoll(
@@ -191,4 +191,4 @@ export function Quota({ account, request, compact }) {
       </Popover.Dropdown>
     </Popover>
   );
-}
+});

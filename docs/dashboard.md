@@ -7,6 +7,12 @@ environment.
 kaggle-dashboard --port 8791
 # Reopen the same dashboard from another terminal.
 kaggle-dashboard --port 8791 --open
+# List running dashboards and stop one or all of them.
+kaggle-dashboard list
+kaggle-dashboard stop 8791
+kaggle-dashboard stop --all
+# Replace an existing dashboard on the same port.
+kaggle-dashboard --port 8791 --replace
 ```
 
 Use `python -m kaggle_extend_api.dashboard` if the command is outside your

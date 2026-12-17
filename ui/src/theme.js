@@ -6,6 +6,7 @@ import {
   Button,
   Tooltip,
   Drawer,
+  Menu,
   Modal,
   NavLink,
   SegmentedControl,
@@ -52,6 +53,15 @@ export const dashboardTheme = (t, reduced) => {
           openDelay: 400,
           withArrow: true,
           transitionProps: { ...transition, duration: duration.feedback },
+        },
+      }),
+      Menu: Menu.extend({
+        defaultProps: {
+          transitionProps: {
+            transition: "pop-top-left",
+            ...transition,
+            duration: duration.feedback,
+          },
         },
       }),
       Modal: Modal.extend({

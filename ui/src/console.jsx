@@ -2,7 +2,7 @@ import { motion } from "motion/react";
 import { overlay } from "./motion";
 import i18n from "./i18n";
 import { useTranslation } from "react-i18next";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Group,
@@ -34,7 +34,26 @@ import { CopyButton, IconButton, State } from "./shared";
 
 const resizeHitArea = { fine: 6, coarse: 16 };
 
-function KernelOutput({ request, scope, target, onStop, retry, visible }) {
+function countLines(text) {
+  if (!text) return 0;
+  let end = text.length;
+  while (end > 0 && /\s/.test(text[end - 1])) end--;
+  if (end === 0) return 1;
+  let lines = 1;
+  for (let i = 0; i < end; i++) {
+    if (text.charCodeAt(i) === 10) lines++;
+  }
+  return lines;
+}
+
+const KernelOutput = memo(function KernelOutput({
+  request,
+  scope,
+  target,
+  onStop,
+  retry,
+  visible,
+}) {
   const { t } = useTranslation();
 
   const [state, setState] = useState("connecting");
@@ -94,6 +113,8 @@ function KernelOutput({ request, scope, target, onStop, retry, visible }) {
     observer.observe(element);
     return () => observer.disconnect();
   }, [visible]);
+
+  const lineCount = useMemo(() => countLines(text), [text]);
 
   return (
     <section
@@ -178,12 +199,7 @@ function KernelOutput({ request, scope, target, onStop, retry, visible }) {
       </div>
       <div className="console-footer">
         <span>
-          {text
-            ? text
-                .trimEnd()
-                .split("\n")
-                .length.toLocaleString(document.documentElement.lang)
-            : 0}{" "}
+          {lineCount.toLocaleString(document.documentElement.lang)}{" "}
           {t("lines")}
         </span>
         <span className="fill" />
@@ -196,9 +212,17 @@ function KernelOutput({ request, scope, target, onStop, retry, visible }) {
       </div>
     </section>
   );
-}
+});
 
-function Bash({ request, scope, started, start, connected, visible, close }) {
+const Bash = memo(function Bash({
+  request,
+  scope,
+  started,
+  start,
+  connected,
+  visible,
+  close,
+}) {
   const { t } = useTranslation();
 
   const [state, setState] = useState("connecting");
@@ -336,10 +360,15 @@ function Bash({ request, scope, started, start, connected, visible, close }) {
       )}
     </section>
   );
-}
+});
 
 // Changing the layout must not remount either stream or its remote channel.
-export function ConsoleLayout({ children, dock, shown, expanded }) {
+export const ConsoleLayout = memo(function ConsoleLayout({
+  children,
+  dock,
+  shown,
+  expanded,
+}) {
   const { t } = useTranslation();
 
   const panel = useRef(null);
@@ -376,9 +405,9 @@ export function ConsoleLayout({ children, dock, shown, expanded }) {
       </Panel>
     </PanelGroup>
   );
-}
+});
 
-export function ConsoleDock({
+export const ConsoleDock = memo(function ConsoleDock({
   request,
   scope,
   kernel,
@@ -526,4 +555,4 @@ export function ConsoleDock({
       </PanelGroup>
     </motion.div>
   );
-}
+});

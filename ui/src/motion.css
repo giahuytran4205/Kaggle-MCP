@@ -23,6 +23,98 @@
     scale: 0.8;
   }
 }
+@keyframes row-enter {
+  0% {
+    opacity: 0;
+    translate: 0 -8px;
+    background-color: light-dark(
+      rgba(25, 150, 123, 0.12),
+      rgba(97, 198, 172, 0.16)
+    );
+  }
+  35% {
+    opacity: 1;
+    translate: 0 0;
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@keyframes flash-done {
+  0% {
+    background-color: light-dark(
+      rgba(25, 150, 123, 0.14),
+      rgba(97, 198, 172, 0.18)
+    );
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@keyframes flash-error {
+  0% {
+    background-color: light-dark(
+      rgba(224, 49, 49, 0.13),
+      rgba(255, 107, 107, 0.18)
+    );
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@keyframes flash-busy {
+  0% {
+    background-color: light-dark(
+      rgba(232, 89, 12, 0.13),
+      rgba(255, 169, 77, 0.16)
+    );
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@keyframes flash-running {
+  0% {
+    background-color: light-dark(
+      rgba(34, 139, 230, 0.12),
+      rgba(116, 192, 252, 0.16)
+    );
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@keyframes card-flash {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes status-swap {
+  from {
+    opacity: 0;
+    translate: 0 3px;
+    scale: 0.9;
+  }
+}
+@keyframes live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    scale: 1;
+  }
+  50% {
+    opacity: 0.52;
+    scale: 0.88;
+  }
+}
+@keyframes panel-enter {
+  from {
+    opacity: 0;
+  }
+}
 .workspace-wrap > .mantine-Group-root:first-child,
 .account-action,
 .mantine-Alert-root {
@@ -34,11 +126,116 @@
 .console-pane,
 .term-host,
 .events-table tbody tr,
+.session-link,
 [cmdk-empty],
 .quota-summary {
   animation: appear var(--reveal) var(--ease);
 }
-.history[data-searching="true"] :is(tr, .notebook-cell, .status-badge) {
+.mantine-Tabs-panel {
+  animation: panel-enter var(--reveal) var(--ease);
+}
+.crumb-label,
+.status-text,
+.value-reveal {
+  display: inline-block;
+  animation: appear var(--reveal) var(--ease);
+}
+.action-reveal {
+  animation: reveal var(--feedback) var(--ease);
+}
+.status-badge {
+  transition:
+    background-color var(--layout) var(--ease),
+    color var(--layout) var(--ease),
+    border-color var(--layout) var(--ease);
+}
+.status-badge-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: status-swap var(--reveal) var(--ease);
+}
+.status-badge-label {
+  display: inline-block;
+  animation: status-swap var(--reveal) var(--ease);
+}
+.status-badge[data-state="busy"] .status-badge-icon,
+.live-indicator,
+.online-state:not([data-failed="true"])::before {
+  animation: live-pulse 2.2s ease-in-out infinite;
+}
+.online-state::before {
+  transition: background-color var(--layout) var(--ease);
+}
+.events-table tbody tr[data-fresh="true"] > td {
+  animation: row-enter var(--highlight) var(--ease);
+}
+.events-table tbody tr[data-state-change="done"] > td,
+.events-table tbody tr[data-state-change="idle"] > td,
+.events-table tbody tr[data-state-change="connected"] > td {
+  animation: flash-done var(--highlight) var(--ease);
+}
+.events-table tbody tr[data-state-change="error"] > td,
+.events-table tbody tr[data-state-change="dead"] > td,
+.events-table tbody tr[data-state-change="failed"] > td {
+  animation: flash-error var(--highlight) var(--ease);
+}
+.events-table tbody tr[data-state-change="busy"] > td {
+  animation: flash-busy var(--highlight) var(--ease);
+}
+.events-table tbody tr[data-state-change="running"] > td,
+.events-table tbody tr[data-state-change="starting"] > td,
+.events-table tbody tr[data-state-change="connecting"] > td {
+  animation: flash-running var(--highlight) var(--ease);
+}
+.kernel,
+.notebook-cell {
+  position: relative;
+}
+.kernel[data-fresh="true"]::after,
+.kernel[data-state-change]::after,
+.notebook-cell[data-fresh="true"]::after,
+.notebook-cell[data-state-change]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  animation: card-flash var(--highlight) var(--ease) forwards;
+}
+.kernel[data-fresh="true"]::after,
+.notebook-cell[data-fresh="true"]::after,
+.kernel[data-state-change="idle"]::after,
+.kernel[data-state-change="done"]::after,
+.kernel[data-state-change="connected"]::after,
+.notebook-cell[data-state-change="done"]::after {
+  background: light-dark(rgba(25, 150, 123, 0.1), rgba(97, 198, 172, 0.14));
+  box-shadow: inset 0 0 0 1px
+    light-dark(rgba(25, 150, 123, 0.35), rgba(97, 198, 172, 0.4));
+}
+.kernel[data-state-change="busy"]::after {
+  background: light-dark(rgba(232, 89, 12, 0.1), rgba(255, 169, 77, 0.14));
+  box-shadow: inset 0 0 0 1px
+    light-dark(rgba(232, 89, 12, 0.35), rgba(255, 169, 77, 0.4));
+}
+.kernel[data-state-change="running"]::after,
+.kernel[data-state-change="starting"]::after,
+.kernel[data-state-change="connecting"]::after,
+.notebook-cell[data-state-change="running"]::after {
+  background: light-dark(rgba(34, 139, 230, 0.1), rgba(116, 192, 252, 0.14));
+  box-shadow: inset 0 0 0 1px
+    light-dark(rgba(34, 139, 230, 0.35), rgba(116, 192, 252, 0.4));
+}
+.kernel[data-state-change="error"]::after,
+.kernel[data-state-change="dead"]::after,
+.kernel[data-state-change="failed"]::after,
+.notebook-cell[data-state-change="error"]::after {
+  background: light-dark(rgba(224, 49, 49, 0.1), rgba(255, 107, 107, 0.14));
+  box-shadow: inset 0 0 0 1px
+    light-dark(rgba(224, 49, 49, 0.35), rgba(255, 107, 107, 0.4));
+}
+.history[data-searching="true"]
+  :is(tr, tr > td, .notebook-cell, .notebook-cell::after, .status-badge, .status-badge-icon, .status-badge-label) {
   animation: none;
 }
 .mantine-Tabs-tab {
@@ -79,6 +276,7 @@
   animation: swap-theme var(--layout) var(--ease);
 }
 body,
+.topbar,
 .kernel,
 .kernel .mantine-ThemeIcon-root,
 .events-table,

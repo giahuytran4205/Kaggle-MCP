@@ -1,6 +1,6 @@
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
-import { useCallback, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import {
   Button,
   Group,
@@ -25,7 +25,7 @@ import { ConsoleLayout, ConsoleDock } from "./console";
 import { Kernels } from "./kernel";
 import { CopyButton } from "./shared";
 
-export function Workspace({
+export const Workspace = memo(function Workspace({
   scope,
   session,
   title,
@@ -59,30 +59,36 @@ export function Workspace({
   );
   const kernels = usePoll(scope.id ? readKernels : null, 30000);
 
-  function showPane(next) {
-    setPane(
-      wide &&
-        readPreference("kaggle.split", false) &&
-        (next === "bash" ? kernel : terminalOpen)
-        ? "split"
-        : next,
-    );
-  }
-  function watch(id) {
-    setKernel(id);
-    setLogEpoch((previous) => previous + 1);
-    showPane("output");
-  }
-  function stopLog() {
+  const showPane = useCallback(
+    (next) => {
+      setPane(
+        wide &&
+          readPreference("kaggle.split", false) &&
+          (next === "bash" ? kernel : terminalOpen)
+          ? "split"
+          : next,
+      );
+    },
+    [wide, kernel, terminalOpen],
+  );
+  const watch = useCallback(
+    (id) => {
+      setKernel(id);
+      setLogEpoch((previous) => previous + 1);
+      showPane("output");
+    },
+    [showPane],
+  );
+  const stopLog = useCallback(() => {
     setKernel(null);
     setPane(terminalOpen ? "bash" : null);
     setExpanded(false);
-  }
-  function openTerminal() {
+  }, [terminalOpen]);
+  const openTerminal = useCallback(() => {
     setTerminalOpen(true);
     showPane("bash");
-  }
-  function closeTerminal() {
+  }, [showPane]);
+  const closeTerminal = useCallback(() => {
     const finish = () => {
       setShell(false);
       onShell(false);
@@ -99,15 +105,35 @@ export function Workspace({
         onOk: finish,
       });
     else finish();
-  }
+  }, [onShell, kernel, shellRunning, modal, t]);
 
-  const items = [
-    ...(scope.id
-      ? [{ key: "overview", icon: LayoutDashboard, label: t("Overview") }]
-      : []),
-    { key: "events", icon: Activity, label: t("Activity") },
-    { key: "cells", icon: Code2, label: t("Cell") },
-  ];
+  const retryLog = useCallback(() => watch(kernel), [watch, kernel]);
+  const selectPane = useCallback((value) => {
+    setPane(value);
+    localStorage.setItem("kaggle.split", JSON.stringify(value === "split"));
+  }, []);
+  const startShell = useCallback(() => {
+    setShell(true);
+    onShell(true);
+  }, [onShell]);
+  const hideDock = useCallback(() => {
+    setExpanded(false);
+    setPane(null);
+  }, []);
+  const showOutputPane = useCallback(() => showPane("output"), [showPane]);
+  const openEventsTab = useCallback(() => setTab("events"), [setTab]);
+  const recentEvents = useMemo(() => events.slice(0, 8), [events]);
+
+  const items = useMemo(
+    () => [
+      ...(scope.id
+        ? [{ key: "overview", icon: LayoutDashboard, label: t("Overview") }]
+        : []),
+      { key: "events", icon: Activity, label: t("Activity") },
+      { key: "cells", icon: Code2, label: t("Cell") },
+    ],
+    [scope.id, t],
+  );
 
   return (
     <ConsoleLayout
@@ -119,28 +145,16 @@ export function Workspace({
           scope={scope}
           kernel={kernel}
           logEpoch={logEpoch}
-          retryLog={() => watch(kernel)}
+          retryLog={retryLog}
           stopLog={stopLog}
           pane={pane}
-          selectPane={(value) => {
-            setPane(value);
-            localStorage.setItem(
-              "kaggle.split",
-              JSON.stringify(value === "split"),
-            );
-          }}
+          selectPane={selectPane}
           terminalOpen={terminalOpen}
           shell={shell}
-          start={() => {
-            setShell(true);
-            onShell(true);
-          }}
+          start={startShell}
           connected={onShell}
           close={closeTerminal}
-          hide={() => {
-            setExpanded(false);
-            setPane(null);
-          }}
+          hide={hideDock}
           wide={wide}
           expanded={expanded}
           setExpanded={setExpanded}
@@ -167,7 +181,8 @@ export function Workspace({
                 <>
                   {kernel && !pane && (
                     <Button
-                      onClick={() => showPane("output")}
+                      className="action-reveal"
+                      onClick={showOutputPane}
                       leftSection={<Radio size={15} />}
                     >
                       Output
@@ -183,7 +198,11 @@ export function Workspace({
                     onClick={openTerminal}
                     rightSection={
                       shellRunning ? (
-                        <Radio color="var(--mantine-color-teal-4)" size={15} />
+                        <Radio
+                          className="live-indicator"
+                          color="var(--mantine-color-teal-4)"
+                          size={15}
+                        />
                       ) : null
                     }
                   >
@@ -224,7 +243,7 @@ export function Workspace({
                       kernels={kernels}
                       watch={watch}
                       active={kernel}
-                      restore={() => showPane("output")}
+                      restore={showOutputPane}
                     />
                     <section>
                       <Group
@@ -243,13 +262,13 @@ export function Workspace({
                           variant="subtle"
                           color="gray"
                           rightSection={<ArrowRight size={15} />}
-                          onClick={() => setTab("events")}
+                          onClick={openEventsTab}
                         >
                           {t("View all")}
                         </Button>
                       </Group>
                       <EventTable
-                        events={events.slice(0, 8)}
+                        events={recentEvents}
                         loading={loading}
                         open={open}
                       />
@@ -277,8 +296,13 @@ export function Workspace({
       </div>
     </ConsoleLayout>
   );
-}
-function WorkspaceTitle({ title, scope, session, profile }) {
+});
+const WorkspaceTitle = memo(function WorkspaceTitle({
+  title,
+  scope,
+  session,
+  profile,
+}) {
   const { t } = useTranslation();
 
   return (
@@ -309,4 +333,4 @@ function WorkspaceTitle({ title, scope, session, profile }) {
       </Group>
     </div>
   );
-}
+});

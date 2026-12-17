@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
-import { memo, useState, useEffect, useMemo } from "react";
+import { memo, useState, useEffect, useMemo, useRef } from "react";
+import { useListFlip, useRowChanges } from "./motion";
 import {
   Alert,
   Button,
@@ -50,16 +51,29 @@ const Output = memo(function Output({ format, value }) {
   const { t } = useTranslation();
 
   const [broken, setBroken] = useState(null);
-  if (format === "text/html" || format === "text/markdown") {
+  const cleanHtml = useMemo(() => {
+    if (format !== "text/html" && format !== "text/markdown") return "";
     const html =
       format === "text/html" ? value : marked.parse(value, { async: false });
     // Only allow static formatting. No attributes for navigation, styles or network access.
-    const clean = DOMPurify.sanitize(html, markup);
-    if (clean.trim())
+    return DOMPurify.sanitize(html, markup);
+  }, [format, value]);
+  const plainText = useMemo(() => {
+    if (
+      format === "text/html" ||
+      format === "text/markdown" ||
+      ["image/png", "image/jpeg", "image/svg+xml"].includes(format)
+    ) {
+      return "";
+    }
+    return value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+  }, [format, value]);
+  if (format === "text/html" || format === "text/markdown") {
+    if (cleanHtml.trim())
       return (
         <div
           className="rich-output"
-          dangerouslySetInnerHTML={{ __html: clean }}
+          dangerouslySetInnerHTML={{ __html: cleanHtml }}
         />
       );
   }
@@ -83,13 +97,18 @@ const Output = memo(function Output({ format, value }) {
     );
   }
   return (
-    <pre className={format === "stderr" ? "traceback" : ""}>
-      {value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")}
-    </pre>
+    <pre className={format === "stderr" ? "traceback" : ""}>{plainText}</pre>
   );
 });
 
-function NotebookCell({ event, record, call, open }) {
+const NotebookCell = memo(function NotebookCell({
+  event,
+  record,
+  call,
+  open,
+  fresh,
+  changedState,
+}) {
   const { t } = useTranslation();
 
   const [hidden, setHidden] = useState(false);
@@ -119,6 +138,9 @@ function NotebookCell({ event, record, call, open }) {
     <Paper
       component="article"
       className="notebook-cell"
+      data-flip-key={event.id}
+      data-fresh={fresh ? "true" : undefined}
+      data-state-change={changedState}
       withBorder
       aria-label={"Cell " + (count ?? event.tool)}
     >
@@ -197,24 +219,59 @@ function NotebookCell({ event, record, call, open }) {
       </Collapse>
     </Paper>
   );
-}
+});
 
-export function Notebook({ events, all, request, open, cache }) {
+const getCellId = (event) => event.id;
+const getCellState = (event) => event.state;
+
+export const Notebook = memo(function Notebook({
+  events,
+  all,
+  request,
+  open,
+  cache,
+  searching = false,
+}) {
   const { t } = useTranslation();
 
   const [page, setPage] = useState(1);
   const total = Math.ceil(events.length / pageSize);
   const current = Math.min(page, total);
+  const prevPageRef = useRef(current);
+  const pageChanged = prevPageRef.current !== current;
+  useEffect(() => {
+    prevPageRef.current = current;
+  }, [current]);
+  const listRef = useRef(null);
   const rows = events.slice((current - 1) * pageSize, current * pageSize);
-  const pairs = rows.map((e) =>
-    e.tool === "job.run"
-      ? all.find(
-          (a) =>
-            a.tool === "kaggle_run" &&
-            a.account === e.account &&
-            a.job === e.job,
-        )
-      : null,
+  const { fresh, changed } = useRowChanges(
+    events,
+    getCellId,
+    getCellState,
+    false,
+  );
+  useListFlip(
+    listRef,
+    rows.map((e) => e.id).join(","),
+    searching || pageChanged,
+  );
+  const runCalls = useMemo(() => {
+    const map = new Map();
+    for (const item of all) {
+      if (item.tool === "kaggle_run" && item.job) {
+        map.set(item.account + "\0" + item.job, item);
+      }
+    }
+    return map;
+  }, [all]);
+  const pairs = useMemo(
+    () =>
+      rows.map((e) =>
+        e.tool === "job.run" && e.job
+          ? (runCalls.get(e.account + "\0" + e.job) ?? null)
+          : null,
+      ),
+    [rows, runCalls],
   );
   const selection = JSON.stringify(
     [...rows, ...pairs.filter(Boolean)].map((e) => [e.id, cellRevision(e)]),
@@ -258,7 +315,7 @@ export function Notebook({ events, all, request, open, cache }) {
       </Alert>
     );
   return (
-    <Stack gap="sm">
+    <Stack ref={listRef} gap="sm">
       {rows.map((event, i) =>
         cache.has(event.id) ? (
           <NotebookCell
@@ -267,14 +324,17 @@ export function Notebook({ events, all, request, open, cache }) {
             record={cache.get(event.id).record}
             call={cache.get(pairs[i]?.id)?.record}
             open={open}
+            fresh={fresh.has(event.id)}
+            changedState={changed.get(event.id)?.state}
           />
         ) : snapshot.selection === selection ? (
-          <Alert key={event.id} color="gray">
+          <Alert key={event.id} data-flip-key={event.id} color="gray">
             {t("This cell has expired from recent history.")}
           </Alert>
         ) : (
           <Skeleton
             key={event.id}
+            data-flip-key={event.id}
             height={138}
             aria-label={t("Loading cell")}
           />
@@ -291,7 +351,7 @@ export function Notebook({ events, all, request, open, cache }) {
       )}
     </Stack>
   );
-}
+});
 
 function cellRevision(event) {
   return JSON.stringify([event.time, event.state]);

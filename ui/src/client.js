@@ -1,5 +1,5 @@
 import i18n from "./i18n";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 export async function api(key, endpoint, data = {}, options = {}) {
   const response = await fetch("/" + endpoint, {
@@ -36,8 +36,11 @@ export function usePoll(request, interval) {
     if (!request) return;
     let active = true;
     let timer;
+    let inFlight = false;
     let snapshot;
     const load = async (manual) => {
+      if (inFlight) return;
+      inFlight = true;
       if (manual) setState((previous) => ({ ...previous, loading: true }));
       try {
         const data = await request();
@@ -56,21 +59,32 @@ export function usePoll(request, interval) {
             failed: true,
           }));
       } finally {
-        if (active && interval)
+        inFlight = false;
+        if (active && interval) {
+          clearTimeout(timer);
           timer = setTimeout(
             () => load(false),
             document.hidden ? Math.max(interval, 12000) : interval,
           );
+        }
       }
     };
+    const onVisibility = () => {
+      if (!document.hidden && active && interval) {
+        clearTimeout(timer);
+        load(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     load(true);
     return () => {
       active = false;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [request, interval, revision]);
 
-  return { ...state, reload };
+  return useMemo(() => ({ ...state, reload }), [state, reload]);
 }
 
 function decodeBase64(encoded) {

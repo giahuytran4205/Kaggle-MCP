@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Alert,
@@ -23,7 +23,7 @@ import {
 } from "lucide-react";
 import { IconButton } from "./shared";
 
-export function AccountsDialog({
+export const AccountsDialog = memo(function AccountsDialog({
   opened,
   onClose,
   profiles,
@@ -177,7 +177,13 @@ export function AccountsDialog({
                     {display_name || account}
                   </Text>
                   {active === account && (
-                    <Badge tt="none" size="sm" color="gray" variant="light">
+                    <Badge
+                      className="status-badge"
+                      tt="none"
+                      size="sm"
+                      color="gray"
+                      variant="light"
+                    >
                       {t("Default")}
                     </Badge>
                   )}
@@ -389,4 +395,4 @@ export function AccountsDialog({
       </Stack>
     </Modal>
   );
-}
+});

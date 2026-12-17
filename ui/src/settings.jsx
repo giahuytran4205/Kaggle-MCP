@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Group,
@@ -44,7 +45,7 @@ export function Language() {
   );
 }
 
-export function Settings({
+export const Settings = memo(function Settings({
   opened,
   onClose,
   dark,
@@ -96,4 +97,4 @@ export function Settings({
       </Stack>
     </Modal>
   );
-}
+});

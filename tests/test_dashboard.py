@@ -1,7 +1,11 @@
 import json
+import os
 import runpy
+import signal
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
@@ -243,3 +247,229 @@ def test_duplex_channel_writes_and_idle_cleanup(monkeypatch):
         server.service_actions()
         channel.socket.abort.assert_called_once()
         assert key not in server.channels
+
+
+def _write_state(server):
+    journal.prepare()
+    path = journal.directory() / f"{server.server_port}.json"
+    dashboard.atomic_json(
+        path,
+        {
+            "url": f"{server.origin}/#{server.key}",
+            "port": server.server_port,
+            "pid": os.getpid(),
+            "started_at": time.time(),
+        },
+    )
+    return path
+
+
+def test_dashboard_ping_and_shutdown_require_auth():
+    with dashboard.Dashboard(0) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            headers = {"X-Dashboard-Key": server.key, "Origin": server.origin}
+            assert requests.post(server.origin + "/ping", json={}, headers={"Origin": server.origin}, timeout=2).status_code == 403
+            assert requests.post(server.origin + "/shutdown", json={}, headers={"Origin": "https://example.org", "X-Dashboard-Key": server.key}, timeout=2).status_code == 403
+            ping = requests.post(server.origin + "/ping", json={}, headers=headers, timeout=2)
+            assert ping.status_code == 200
+            assert ping.json() == {"ok": True, "port": server.server_port, "pid": os.getpid()}
+            stop = requests.post(server.origin + "/shutdown", json={}, headers=headers, timeout=2)
+            assert stop.status_code == 200
+            assert stop.json()["stopping"] is True
+            worker.join(timeout=3)
+            assert not worker.is_alive()
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+
+
+def test_dashboard_list_prunes_stale_and_hides_key(capsys):
+    journal.prepare()
+    stale = journal.directory() / "59999.json"
+    stale.write_text('{"url": "http://127.0.0.1:59999/#dead"}', encoding="utf-8")
+    with dashboard.Dashboard(0) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            state = _write_state(server)
+            dashboard.main(["list", "--json"])
+            out = capsys.readouterr().out
+            assert server.key not in out
+            assert not stale.exists()
+            items = json.loads(out)
+            assert len(items) == 1
+            assert items[0]["port"] == server.server_port
+            assert items[0]["pid"] == os.getpid()
+            assert items[0]["origin"] == server.origin
+            assert "url" not in items[0]
+
+            dashboard.main(["list"])
+            table = capsys.readouterr().out
+            assert server.key not in table
+            assert str(server.server_port) in table
+            assert str(os.getpid()) in table
+            assert state.exists()
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+
+
+def test_dashboard_stop_single_multiple_and_all(capsys):
+    with dashboard.Dashboard(0) as s1, dashboard.Dashboard(0) as s2:
+        w1 = threading.Thread(target=s1.serve_forever, daemon=True)
+        w2 = threading.Thread(target=s2.serve_forever, daemon=True)
+        w1.start()
+        w2.start()
+        try:
+            p1 = _write_state(s1)
+            p2 = _write_state(s2)
+
+            with pytest.raises(SystemExit) as exc:
+                dashboard.main(["stop"])
+            assert exc.value.code == 2
+            capsys.readouterr()
+
+            dashboard.main(["stop", str(s1.server_port)])
+            capsys.readouterr()
+            w1.join(timeout=3)
+            assert not w1.is_alive()
+            assert not p1.exists()
+            assert p2.exists()
+
+            dashboard.main(["stop"])
+            capsys.readouterr()
+            w2.join(timeout=3)
+            assert not w2.is_alive()
+            assert not p2.exists()
+        finally:
+            s1.shutdown()
+            s2.shutdown()
+            w1.join(timeout=3)
+            w2.join(timeout=3)
+
+    with dashboard.Dashboard(0) as s1, dashboard.Dashboard(0) as s2:
+        w1 = threading.Thread(target=s1.serve_forever, daemon=True)
+        w2 = threading.Thread(target=s2.serve_forever, daemon=True)
+        w1.start()
+        w2.start()
+        try:
+            p1 = _write_state(s1)
+            p2 = _write_state(s2)
+            dashboard.main(["stop", "--all", "--json"])
+            result = json.loads(capsys.readouterr().out)
+            assert {r["status"] for r in result} == {"stopped"}
+            w1.join(timeout=3)
+            w2.join(timeout=3)
+            assert not p1.exists() and not p2.exists()
+        finally:
+            s1.shutdown()
+            s2.shutdown()
+            w1.join(timeout=3)
+            w2.join(timeout=3)
+
+
+def test_dashboard_replace_and_conflict():
+    journal.prepare()
+    env = {**os.environ, "PYTHONPATH": str(Path(dashboard.__file__).resolve().parents[1])}
+    old_proc = subprocess.Popen(
+        [sys.executable, "-m", "kaggle_extend_api.dashboard", "--port", "0", "--no-browser"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    new_thread = None
+    state_file = None
+    try:
+        line = old_proc.stdout.readline()
+        assert "127.0.0.1:" in line
+        files = list(journal.directory().glob("*.json"))
+        assert len(files) == 1
+        state_file = files[0]
+        old_info = dashboard.probe_instance(state_file)
+        port = old_info["port"]
+        assert old_info["status"] == "running"
+
+        with pytest.raises(SystemExit) as exc:
+            dashboard.main(["--port", str(port), "--no-browser"])
+        assert "already in use" in str(exc.value)
+
+        def run_replace():
+            dashboard.main(["--port", str(port), "--no-browser", "--replace"])
+
+        new_thread = threading.Thread(target=run_replace, daemon=True)
+        new_thread.start()
+        assert old_proc.wait(timeout=5) == 0
+
+        deadline = time.monotonic() + 5
+        new_info = None
+        while time.monotonic() < deadline:
+            if state_file.exists():
+                probed = dashboard.probe_instance(state_file)
+                if probed["status"] == "running" and probed["key"] != old_info["key"]:
+                    new_info = probed
+                    break
+            time.sleep(0.05)
+        assert new_info is not None
+        assert dashboard.stop_instance(new_info)["status"] == "stopped"
+        new_thread.join(timeout=5)
+        assert not new_thread.is_alive()
+        assert not state_file.exists()
+    finally:
+        if old_proc.poll() is None:
+            old_proc.kill()
+            old_proc.wait(timeout=5)
+        if state_file is not None:
+            state_file.unlink(missing_ok=True)
+
+
+def test_legacy_instance_probe_and_sigint_stop(monkeypatch):
+    journal.prepare()
+    with dashboard.Dashboard(0) as server:
+        port = server.server_port
+        path = journal.directory() / f"{port}.json"
+        dashboard.atomic_json(path, {"url": f"{server.origin}/#{server.key}"})
+        monkeypatch.setattr(dashboard, "_local_post", lambda p, ep, k, **kw: (400, None))
+        monkeypatch.setattr(dashboard, "_find_legacy_pid", lambda p: 424242 if p == port else None)
+
+        info = dashboard.probe_instance(path)
+        assert info["status"] == "running"
+        assert info["supports_shutdown"] is False
+        assert info["pid"] == 424242
+
+        signals = []
+        monkeypatch.setattr(dashboard.os, "kill", lambda pid, sig: signals.append((pid, sig)))
+        monkeypatch.setattr(dashboard, "_wait_stopped", lambda p, k, pid, t: True)
+        res = dashboard.stop_instance(info)
+        assert res["status"] == "stopped"
+        assert signals[0][0] == 424242
+        assert not path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM check")
+def test_dashboard_subprocess_sigterm_cleanup():
+    journal.prepare()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "kaggle_extend_api.dashboard", "--port", "0", "--no-browser"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(Path(dashboard.__file__).resolve().parents[1])},
+    )
+    try:
+        line = proc.stdout.readline()
+        assert "127.0.0.1:" in line
+        files = list(journal.directory().glob("*.json"))
+        assert len(files) == 1
+        state = json.loads(files[0].read_text(encoding="utf-8"))
+        assert state["pid"] == proc.pid
+
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=5) == 0
+        assert not files[0].exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
