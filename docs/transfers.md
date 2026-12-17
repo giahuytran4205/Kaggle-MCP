@@ -2,15 +2,22 @@
 
 `kaggle_transfer` works with files under `/kaggle/working`. The `local` path
 belongs to the machine running the MCP server. A completed job reports the
-number of bytes, SHA-256, transport, and elapsed time. Transfer to an existing
-destination replaces it atomically after the transfer succeeds.
+number of bytes, SHA-256, elapsed time, and end-to-end throughput in MiB/s.
+Transfer to an existing destination replaces it atomically after the transfer
+succeeds.
 
 ## Jupyter
 
 Omit `relay` to use the signed Jupyter proxy with either Internet setting.
-Downloads stream binary data. Uploads send 1 MiB chunks through the Contents API,
-then verify the staging file and move it to the destination. The selected
-session must be idle. Use `kaggle_files` for small file edits and directory lists.
+Downloads stream binary data. Uploads use 8 MiB chunks through the Contents
+API, with a 1 MiB fallback if the server rejects the larger request. The
+server verifies the staging file before moving it into place. The selected
+session must be idle.
+
+For synchronous copies, `kaggle_files` also streams regular downloads. Its
+upload uses a single request with bounded memory and falls back to chunked
+upload if the proxy returns HTTP 413. Use `kaggle_transfer` when you need to
+poll progress or check the result with SHA-256.
 
 ```text
 kaggle_transfer(direction="upload", session="<session>",
@@ -26,7 +33,9 @@ final move, inspect the destination and any staging path shown by
 For Internet-enabled notebooks, a relay stores the artifact temporarily so
 the host and Kaggle can stream it over HTTPS. Transfer speed depends on both
 endpoints and the storage provider. The data is uploaded once and streamed
-down once. Bytes never pass through Jupyter output.
+down once. SHA-256 is computed as each leg streams. The result also reports
+`put_seconds` and `get_seconds` to show which leg takes longer. These timings
+include any Jupyter dispatch or verification work for the corresponding leg.
 
 Generate a presigned PUT and GET for the same object in an existing
 S3-compatible bucket. Use a unique object key for each transfer and an expiry

@@ -22,6 +22,7 @@ from urllib.parse import quote, urlencode
 import requests
 import websocket
 
+from kaggle_extend_api._transfer_http import DownloadHTTPError, TransferFailure, download
 from kaggle_extend_api.errors import ToolError
 
 DEFAULT_KERNEL_NAME = "python3"
@@ -34,6 +35,38 @@ class JupyterHTTPError(ToolError):
         super().__init__(f"{method} {path} -> {status}: {detail}")
         self.status = status
         self.detail = detail
+
+
+class _ContentsUpload:
+    """Produce a sized Jupyter JSON body without buffering the entire file."""
+
+    _PREFIX = b'{"type":"file","format":"base64","content":"'
+    _SUFFIX = b'"}'
+    _BLOCK = 3 * 256 * 1024
+
+    def __init__(self, stream):
+        self.stream = stream
+        info = os.fstat(stream.fileno())
+        self.size = info.st_size
+        self.modified = info.st_mtime_ns
+
+    def __len__(self):
+        return len(self._PREFIX) + 4 * ((self.size + 2) // 3) + len(self._SUFFIX)
+
+    def __iter__(self):
+        yield self._PREFIX
+        remaining = self.size
+        while remaining:
+            count = min(remaining, self._BLOCK)
+            chunk = self.stream.read(count)
+            if len(chunk) != count:
+                raise ToolError("Local file changed during upload")
+            yield base64.b64encode(chunk)
+            remaining -= count
+        after = os.fstat(self.stream.fileno())
+        if (after.st_size, after.st_mtime_ns) != (self.size, self.modified):
+            raise ToolError("Local file changed during upload")
+        yield self._SUFFIX
 
 
 def _cell_source(cell: Dict[str, Any]) -> str:
@@ -296,8 +329,25 @@ class JupyterTools:
         directory (``/kaggle/working`` in the container)."""
         return self._req("GET", self._contents_path(path)).json()
 
+    def download_file(self, remote_path, local_path, *, timeout=None):
+        """Stream exact bytes through Jupyter's file endpoint."""
+        path = self._contents_path(remote_path).removeprefix("/api/contents/")
+        return download(f"{self.base_url}/files/{path}?download=1", local_path,
+                        self.timeout if timeout is None else timeout, get=self._http.get)
+
     def get_file(self, remote_path: str, local_path: Optional[str] = None) -> str:
-        """Download ``remote_path`` from the session to ``local_path``."""
+        """Download a file, preserving the Contents API's notebook serialization."""
+        local_path = local_path or os.path.basename(remote_path)
+        if not remote_path.lower().endswith(".ipynb") and ".." not in remote_path.split("/"):
+            try:
+                self.download_file(remote_path, local_path)
+                return local_path
+            except DownloadHTTPError as exc:
+                if not 300 <= exc.status < 400 and exc.status not in (400, 401, 403, 404, 405, 501):
+                    raise ToolError(str(exc)) from None
+            except (TransferFailure, requests.RequestException, ValueError) as exc:
+                message = str(exc) if isinstance(exc, TransferFailure) else "Jupyter file download failed"
+                raise ToolError(message) from None
         model = self._req("GET", self._contents_path(remote_path, content="1")).json()
         content = model.get("content")
         if content is None:
@@ -308,22 +358,20 @@ class JupyterTools:
             data = json.dumps(model["content"], indent=1).encode("utf-8")
         else:  # text / string payloads come back as plain unicode
             data = content.encode("utf-8")
-        local_path = local_path or os.path.basename(remote_path)
         with open(local_path, "wb") as fh:
             fh.write(data)
         return local_path
 
     def put_file(self, local_path: str, remote_path: Optional[str] = None) -> str:
-        """Upload a local file into the session."""
+        """Upload a local file through a single streaming Contents API request."""
         remote_path = remote_path or os.path.basename(local_path)
-        with open(local_path, "rb") as fh:
-            content = base64.b64encode(fh.read()).decode("ascii")
-        body = {
-            "type": "file",
-            "format": "base64",
-            "content": content,
-        }
-        self._req("PUT", self._contents_path(remote_path), json=body)
+        with open(local_path, "rb") as stream:
+            data = _ContentsUpload(stream)
+            path = self._contents_path(remote_path)
+            with self._req("PUT", path, data=data, headers={"Content-Type": "application/json"},
+                           allow_redirects=False) as response:
+                if not 200 <= response.status_code < 300:
+                    raise JupyterHTTPError("PUT", path, response.status_code, "Unexpected upload response")
         return remote_path
 
     def read_text(self, remote_path: str, *, max_bytes: int = 2_000_000) -> str:

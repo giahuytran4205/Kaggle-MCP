@@ -393,3 +393,22 @@ def test_known_server_conflict_does_not_poison_discovery_retries():
     client.find_session.return_value = remote
     assert agent.open("demo", wait=1)["status"] == "done"
     assert client.create_session.call_count == 1
+
+
+def test_files_upload_falls_back_to_chunked_transfer_on_size_rejection(monkeypatch):
+    from kaggle_extend_api.tools import JupyterHTTPError
+
+    agent, client = opened()
+    client.tools.put_file.side_effect = JupyterHTTPError("PUT", "/api/contents/model.bin", 413, "too large")
+    copy = Mock()
+    monkeypatch.setattr("kaggle_extend_api.agent.transfer", copy)
+    assert agent.files("upload", "/kaggle/working/model.bin", local="model.bin") == {
+        "action": "upload", "path": "/kaggle/working/model.bin",
+    }
+    assert copy.call_args.args == (client.tools, "upload", "model.bin", "model.bin")
+
+    copy.reset_mock()
+    client.tools.put_file.side_effect = JupyterHTTPError("PUT", "/api/contents/model.bin", 500, "server error")
+    with pytest.raises(JupyterHTTPError):
+        agent.files("upload", "model.bin", local="model.bin")
+    copy.assert_not_called()

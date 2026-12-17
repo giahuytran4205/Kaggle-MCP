@@ -1,6 +1,7 @@
 """Regression coverage for authentication, SDK requests and Jupyter tools."""
 
 import base64
+from contextlib import nullcontext
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -63,7 +64,11 @@ def test_restore_creates_nested_directories(tmp_path, monkeypatch):
     (tmp_path / 'a' / 'b' / 'test.txt').write_text('hello')
     tools = JupyterTools('https://example.com/proxy')
     calls = []
-    monkeypatch.setattr(tools, '_req', lambda method, path, **kw: calls.append((method, path, kw)))
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return nullcontext(SimpleNamespace(status_code=201))
+
+    monkeypatch.setattr(tools, '_req', request)
     assert tools.restore(str(tmp_path)) == ['a/b/test.txt']
     assert [(m, p) for m, p, k in calls] == [('PUT', '/api/contents/a'), ('PUT', '/api/contents/a/b'), ('PUT', '/api/contents/a/b/test.txt')]
     assert calls[0][2]['json'] == {'type': 'directory'}

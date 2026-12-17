@@ -22,6 +22,7 @@ from kaggle_extend_api.errors import AuthenticationError, KaggleExtendError, Ses
 from kaggle_extend_api.notebook_config import competition_slugs, rules_urls
 from kaggle_extend_api.session import KernelSession
 from kaggle_extend_api.session_probe import inspect_runtime
+from kaggle_extend_api.tools import JupyterHTTPError
 from kaggle_extend_api.transfer import TransferUncertain, relay_urls, remote_file, transfer
 
 
@@ -595,7 +596,7 @@ class KaggleAgent:
         return self.job(job_id, wait=wait)
 
     def files(self, action="list", path="/", *, local=None, text=None, session=None, job=None, offset=0, limit=None):
-        """Contents API paths relative to /kaggle/working, never Python execution."""
+        """Manage files under /kaggle/working using the available Jupyter APIs."""
         if action not in ("list", "read", "write", "upload", "download", "delete"):
             raise ValueError("action must be list/read/write/upload/download/delete")
         limit = (6000 if action == "read" else 50) if limit is None else limit
@@ -625,7 +626,16 @@ class KaggleAgent:
             if action == "write":
                 tools.write_text(path, text)
             elif action == "upload":
-                tools.put_file(local, path)
+                try:
+                    tools.put_file(local, path)
+                except JupyterHTTPError as exc:
+                    if exc.status != 413:
+                        raise
+                    try:
+                        transfer(tools, "upload", remote_file(path), local, on_event=lambda _: None)
+                    except TransferUncertain:
+                        entry.state = "uncertain"
+                        raise
             elif action == "download":
                 return {"saved": tools.get_file(path, local)}
             else:

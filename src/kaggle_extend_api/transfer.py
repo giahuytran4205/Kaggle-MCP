@@ -3,15 +3,17 @@
 import base64
 import hashlib
 import json
+import os
 import time
 import uuid
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 
 from kaggle_extend_api._transfer_http import TransferFailure, download, upload
 from kaggle_extend_api.errors import ToolError
+from kaggle_extend_api.tools import JupyterHTTPError
 
 _REMOTE = """
 try:
@@ -103,69 +105,96 @@ def _run_remote(tools, action, path, url, timeout, expected, on_event, *, stagin
     return result
 
 
-def _upload_jupyter(tools, source, path, timeout, on_event):
-    stage = f"kaggle-transfer-{uuid.uuid4().hex}.bin"
-    deadline = time.monotonic() + timeout
-    digest = hashlib.sha256()
-    size = 0
+_JUPYTER_CHUNK_BYTES = 8 * 1024 * 1024
+_JUPYTER_FALLBACK_BYTES = 1024 * 1024
 
-    with Path(source).open("rb") as stream:
-        chunk = stream.read(1024 * 1024)
-        number = 1
-        try:
-            while True:
-                next_chunk = stream.read(1024 * 1024)
+
+def _stage_jupyter(tools, source, deadline, chunk_bytes):
+    stage = f"kaggle-transfer-{uuid.uuid4().hex}.bin"
+    digest = hashlib.sha256()
+    uploaded = 0
+    attempted = False
+    try:
+        with Path(source).open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            parts = max(1, (info.st_size + chunk_bytes - 1) // chunk_bytes)
+            for part in range(1, parts + 1):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TransferFailure("Jupyter upload exceeded its deadline")
+                count = min(info.st_size - uploaded, chunk_bytes)
+                chunk = stream.read(count)
+                if len(chunk) != count:
+                    raise TransferFailure("Local file changed during upload")
                 body = {"type": "file", "format": "base64", "content": base64.b64encode(chunk).decode("ascii")}
-                if next_chunk or number > 1:
-                    body["chunk"] = number if next_chunk else -1
+                if parts > 1:
+                    body["chunk"] = -1 if part == parts else part
+                attempted = True
                 with tools._req("PUT", tools._contents_path(stage), json=body,
                                 timeout=min(remaining, tools.timeout), allow_redirects=False) as response:
                     if response.status_code not in (200, 201):
-                        raise TransferFailure(f"Jupyter upload failed (HTTP {response.status_code})")
+                        raise JupyterHTTPError("PUT", "", response.status_code, "Jupyter staging rejected a file chunk")
                 digest.update(chunk)
-                size += len(chunk)
-                if not next_chunk:
-                    break
-                chunk = next_chunk
-                number += 1
-            on_event({"type": "jupyter_staged", "bytes": size, "path": stage})
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+                uploaded += count
+            after = os.fstat(stream.fileno())
+            if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                raise TransferFailure("Local file changed during upload")
+            if time.monotonic() >= deadline:
                 raise TransferFailure("Jupyter upload exceeded its deadline")
-        except (OSError, ToolError, TransferFailure):
+        return stage, {"bytes": uploaded, "sha256": digest.hexdigest()}
+    except (OSError, ToolError, TransferFailure) as exc:
+        if attempted and (uploaded or not isinstance(exc, JupyterHTTPError) or exc.status != 413):
             try:
                 tools.delete_file(stage)
             except ToolError:
                 pass
+        raise
+
+
+def _upload_jupyter(tools, source, path, timeout, on_event):
+    deadline = time.monotonic() + timeout
+    chunk_bytes = _JUPYTER_CHUNK_BYTES
+    try:
+        stage, expected = _stage_jupyter(tools, source, deadline, chunk_bytes)
+    except JupyterHTTPError as exc:
+        if exc.status != 413:
             raise
-    expected = {"bytes": size, "sha256": digest.hexdigest()}
-    return _run_remote(tools, "commit", path, None, remaining, expected, on_event, staging=stage)
+        chunk_bytes = _JUPYTER_FALLBACK_BYTES
+        on_event({"type": "jupyter_chunk_retry", "chunk_bytes": chunk_bytes})
+        stage, expected = _stage_jupyter(tools, source, deadline, chunk_bytes)
+    on_event({"type": "jupyter_staged", "bytes": expected["bytes"], "path": stage, "chunk_bytes": chunk_bytes})
+    return _run_remote(tools, "commit", path, None, max(1, deadline - time.monotonic()), expected, on_event, staging=stage)
 
 
 def transfer(tools, direction, path, local, *, relay=None, timeout=900, on_event):
     start = time.monotonic()
+    relay_stages = None
     try:
         if relay is None and direction == "upload":
             result = _upload_jupyter(tools, local, path, timeout, on_event)
         elif relay is None:
-            url = tools.base_url + "/files/" + quote(path, safe="/") + "?download=1"
-            result = download(url, local, timeout)
+            result = tools.download_file(path, local, timeout=timeout)
         else:
             put_url, get_url = relay
             if direction == "upload":
                 expected = upload(put_url, local, timeout)
-                on_event({"type": "relay_staged", "bytes": expected["bytes"]})
-                result = _run_remote(tools, "download", path, get_url, timeout, expected, on_event)
             else:
                 expected = _run_remote(tools, "upload", path, put_url, timeout, None, on_event)
-                on_event({"type": "relay_staged", "bytes": expected["bytes"]})
+            staged = time.monotonic()
+            on_event({"type": "relay_staged", "bytes": expected["bytes"], "put_seconds": round(staged - start, 3)})
+            if direction == "upload":
+                result = _run_remote(tools, "download", path, get_url, timeout, expected, on_event)
+            else:
                 result = download(get_url, local, timeout, expected)
+            relay_stages = {"put_seconds": round(staged - start, 3),
+                            "get_seconds": round(time.monotonic() - staged, 3)}
     except TransferFailure as exc:
         raise ToolError(str(exc)) from None
     except (requests.RequestException, OSError, ValueError):
         raise ToolError("Transfer I/O failed. Check the file, session, and relay availability.") from None
-    return {**result, "direction": direction, "path": path, "local": str(local),
-            "transport": "relay" if relay else "jupyter", "elapsed_seconds": round(time.monotonic() - start, 3)}
+    elapsed = time.monotonic() - start
+    result.update(direction=direction, path=path, local=str(local), transport="relay" if relay else "jupyter",
+                  elapsed_seconds=round(elapsed, 3), throughput_mib_s=round(result["bytes"] / (1024 ** 2 * elapsed), 2))
+    if relay_stages is not None:
+        result.update(relay_stages)
+    return result

@@ -163,7 +163,7 @@ def kaggle_transfer(direction: Literal["upload", "download"], path: str, local: 
 def kaggle_files(action: Literal["list", "read", "write", "upload", "download", "delete"] = "list", path: str = "/",
                  local: Optional[str] = None, text: Optional[str] = None, session: Optional[str] = None,
                  job: Optional[str] = None, account: Optional[str] = None, offset: int = 0, limit: Optional[int] = None) -> Dict[str, Any]:
-    """Select account/session/job then list/read/write/upload/download/delete. Relative to /kaggle/working. list/read pages default 50 items/6000 chars; read <=2MB; upload/download require local path. Reads allowed during jobs, mutations need idle."""
+    """Select account/session/job then list/read/write/upload/download/delete. Relative to /kaggle/working. list/read pages default 50 items/6000 chars; read <=2MB. Upload/download require local path. Downloads stream binary files; uploads fall back to chunks on a size rejection. Use kaggle_transfer for background copy jobs. Reads allowed during jobs, mutations need idle."""
     return runtime.agent(account, session, job).files(action, path, local=local, text=text, session=session, job=job, offset=offset, limit=limit)
 
 

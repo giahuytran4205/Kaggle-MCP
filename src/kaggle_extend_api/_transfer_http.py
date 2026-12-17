@@ -19,37 +19,63 @@ class TransferFailure(Exception):
     """A transfer error safe to report without disclosing request URLs."""
 
 
+class DownloadHTTPError(TransferFailure):
+    def __init__(self, status):
+        super().__init__(f"Download failed (HTTP {status})")
+        self.status = status
+
+
+class _UploadBody:
+    def __init__(self, stream, size):
+        self.stream = stream
+        self.size = size
+        self.sent = 0
+        self.digest = hashlib.sha256()
+
+    def __len__(self):
+        return self.size
+
+    def __iter__(self):
+        while self.sent < self.size:
+            chunk = self.stream.read(min(_CHUNK_SIZE, self.size - self.sent))
+            if not chunk:
+                raise TransferFailure("Source file changed during upload")
+            self.digest.update(chunk)
+            self.sent += len(chunk)
+            yield chunk
+
+
 def upload(url, source, timeout):
-    digest = hashlib.sha256()
     with Path(source).open("rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
             raise TransferFailure("Upload source must be a regular file")
-        for chunk in iter(lambda: stream.read(_CHUNK_SIZE), b""):
-            digest.update(chunk)
-        stream.seek(0)
+        body = _UploadBody(stream, before.st_size)
         with requests.put(
-            url, data=stream if info.st_size else b"", headers={"Content-Length": str(info.st_size)},
+            url, data=body if before.st_size else b"", headers={"Content-Length": str(before.st_size)},
             stream=True, timeout=(10, timeout), allow_redirects=False,
         ) as response:
             if response.status_code not in (200, 201, 204):
                 raise TransferFailure(f"Upload failed (HTTP {response.status_code})")
-    return {"bytes": info.st_size, "sha256": digest.hexdigest()}
+        after = os.fstat(stream.fileno())
+        if body.sent != before.st_size or (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise TransferFailure("Source file changed during upload")
+    return {"bytes": body.sent, "sha256": body.digest.hexdigest()}
 
 
-def download(url, destination, timeout, expected=None):
+def download(url, destination, timeout, expected=None, *, get=requests.get):
     destination = Path(destination)
     temporary = None
     size = 0
     digest = hashlib.sha256()
     deadline = time.monotonic() + timeout
     try:
-        with requests.get(
+        with get(
             url, headers={"Accept-Encoding": "identity"},
             stream=True, timeout=(10, min(timeout, 60)), allow_redirects=False,
         ) as response:
             if response.status_code != 200:
-                raise TransferFailure(f"Download failed (HTTP {response.status_code})")
+                raise DownloadHTTPError(response.status_code)
             destination.parent.mkdir(parents=True, exist_ok=True)
             expected_size = expected["bytes"] if expected is not None else None
             declared = response.headers.get("Content-Length")
